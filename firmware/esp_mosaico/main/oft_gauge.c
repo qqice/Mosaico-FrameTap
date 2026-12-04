@@ -245,14 +245,16 @@ static bool full_access(i2c_master_dev_handle_t d)
 {return control(d,0xffff)&&control(d,0xffff)&&wait_security(d,1);}
 static void configure(i2c_master_dev_handle_t d,bool restore,bool upgrade_model)
 {
-    atomic_store(&configured,false);
     oft_udp_snapshot_t camera;oft_udp_snapshot(&camera);
-    if(camera.head_held||camera.action_busy||camera.shutter_busy||camera.settings_busy||camera.probe_running||camera.control_state==OFT_CONTROL_ACTIVE){printf("OFT_GAUGE configure_blocked=active_camera_input\n");return;}
+    if(camera.head_held||camera.action_busy||camera.shutter_busy||camera.settings_busy||camera.control_state==OFT_CONTROL_ACTIVE){printf("OFT_GAUGE configure_blocked=active_camera_input\n");return;}
     uint16_t s,v,ma,dc;profile_t old,before,target,verify;nvs_handle_t n;bool opened=false,entered=false,changed=false,ok=false,rollback=false;
     uint16_t config_before=0,config_original=0,config_target=0,config_verify=0;uint8_t model_active=0;bool model_saved=false,touch_model=false,target_model=false;
     if(!word(d,0x3a,&s)||((s>>1)&3)!=2||(s&0x400)||!word(d,8,&v)||!word(d,12,&ma)||!word(d,0x3c,&dc)||v<4100||v>4250||(int16_t)ma>3||(int16_t)ma< -3){printf("OFT_GAUGE configure_blocked=need_unsealed_quiet_charged_cell\n");return;}
     if(nvs_open("oft_gauge",NVS_READWRITE,&n)!=ESP_OK)return;
     opened=true;
+    /* Admission refusals leave the verified profile alone. Once starting
+       Full Access, an unverified transaction must remain untrusted. */
+    atomic_store(&configured,false);
     if(!full_access(d))goto done;
     if(!read_profile(d,&before))goto done;
     if(!read_model_config(d,&config_before))goto done;
@@ -268,11 +270,13 @@ static void configure(i2c_master_dev_handle_t d,bool restore,bool upgrade_model)
     config_target=target_model?model_config(config_original):model_saved?config_original:config_before;
     if(touch_model&&(!model_config(config_before)||!model_config(config_original)||!config_target))goto done;
     size_t saved_len=0;esp_err_t saved=nvs_get_blob(n,"backup_v1",NULL,&saved_len);
-    if(saved==ESP_ERR_NVS_NOT_FOUND){
-        if(restore||dc!=3000||!make_profile(&before,&target)||!save_backup(n,&before))goto done;
+    bool new_backup=saved==ESP_ERR_NVS_NOT_FOUND;
+    if(new_backup){
+        if(restore||dc!=3000)goto done;
         old=before;
     }else if(saved!=ESP_OK||!load_backup(n,&old)){printf("OFT_GAUGE configure_blocked=invalid_backup\n");goto done;}
     if(restore)target=old;else if(!make_profile(&old,&target))goto done;
+    if(new_backup&&!save_backup(n,&before))goto done;
     if(!journal(n,2))goto done; // durable pending flag precedes any parameter write
     entered=true; // attempt exit even if the entry status read failed
     if(!cfg_mode(d,true))goto done;

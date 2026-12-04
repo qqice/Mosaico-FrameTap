@@ -254,7 +254,7 @@ static void stick_event(lv_event_t *event)
     }else return;
     float travel=(lv_obj_get_width(stick_area)-54)/2.0f;
     lv_obj_align(knob,LV_ALIGN_CENTER,(int)(yaw*travel),(int)(-pitch*travel));
-    lv_label_set_text_fmt(values,"%s  yaw %+d%%  pitch %+d%%",live_control?"LIVE":"MOCK",(int)(yaw*100),(int)(pitch*100));
+    lv_label_set_text_fmt(values,"%s  yaw %+d%%  pitch %+d%%",live_control?"LIVE":"CONNECTING",(int)(yaw*100),(int)(pitch*100));
     int64_t now=esp_timer_get_time();
     oft_input_t input={.yaw=yaw,.pitch=pitch,.active=active,.gesture=gesture,.timestamp_us=now};oft_udp_input(&input);
     if(!active||now-last_log>100000){
@@ -297,12 +297,7 @@ static void refresh(lv_timer_t *timer)
     shadow_poll();
     menu_test_poll();
     if(v.battery_valid&&esp_timer_get_time()-v.battery_updated_us>=5000000)v.battery_valid=false;
-    lv_label_set_text(connection_label,v.detail[0]?v.detail:"Testing protocol before BLE startup");
     oft_network_snapshot_t wifi;oft_network_snapshot(&wifi);
-    if(v.state==OFT_BLE_READY){
-        if(wifi.state==OFT_NETWORK_CONNECTED)lv_label_set_text(connection_label,"BLE + Pocket hotspot connected / MOCK");
-        else if(wifi.state==OFT_NETWORK_FAULT)lv_label_set_text_fmt(connection_label,"Hotspot failed (reason %d); Disconnect / Scan",wifi.last_reason);
-    }
     oft_udp_snapshot_t udp;oft_udp_snapshot(&udp);
     settings_ui_update(udp);
     oft_video_visible(udp.head_mode);
@@ -356,16 +351,6 @@ static void refresh(lv_timer_t *timer)
     lv_label_set_text(action_labels[0],live_control?"Center":"Scan");
     if(live_control&&!udp.action_busy)lv_obj_remove_state(action_buttons[1],LV_STATE_DISABLED);else lv_obj_add_state(action_buttons[1],LV_STATE_DISABLED);
     if(live_control&&udp.action_busy)lv_obj_add_state(action_buttons[0],LV_STATE_DISABLED);else lv_obj_remove_state(action_buttons[0],LV_STATE_DISABLED);
-    if(udp.state!=OFT_UDP_OFF)lv_label_set_text(connection_label,udp.detail);
-    if(udp.head_mode&&udp.state==OFT_UDP_READY)lv_label_set_text(connection_label,
-        !udp.head_sensor_ready?(udp.head_sensor_calibrated?"IMU recovering: release, then hold again":"Place Mosaico still for 2s to initialize IMU"):
-        udp.action_busy?"Center/action settling; please wait":
-        udp.head_release_required?"PAUSED: release, then hold again":
-        udp.head_limit_mask?"Turn inward to leave soft limit; JOYSTICK mutes":
-        !udp.head_yaw_aligned?"Center once to align yaw-limit coordinates":
-        udp.head_yaw_held?"Near vertical: yaw held; pitch still tracks":
-        udp.head_tracking?(udp.control_state==OFT_CONTROL_ACTIVE?"FOLLOWING target":"ON TARGET (not a limit)"):
-        "Gyro+accel tracking / measured soft limits");
     if(udp.battery_valid&&esp_timer_get_time()-udp.battery_updated_us<5000000){v.battery_valid=true;v.battery=udp.battery;}
     char video_status[32];snprintf(video_status,sizeof(video_status),"%s %u.%u fps",picture.low_latency?"FRESH":"VIDEO",picture.fps_milli/1000,(picture.fps_milli%1000)/100);
     if(picture.sparse_live&&!picture.burst_frames)snprintf(video_status,sizeof(video_status),"IDR %u.%u fps",picture.fps_milli/1000,(picture.fps_milli%1000)/100);
@@ -383,10 +368,16 @@ static void refresh(lv_timer_t *timer)
         udp.action_busy||udp.settings_busy?"Camera busy: release before trying again":
         !udp.head_sensor_ready?"IMU recovering: release before trying again":
         udp.head_tracking?"HEAD TRACKING - release to stop":"Release, then hold center 1s; swipe edges for menus";
-    if(v.state==OFT_BLE_READY)lv_label_set_text_fmt(connection_label,"%s\n%s",udp.shutter_detail[0]?udp.shutter_detail:udp.detail,
-        udp.head_mode&&menu_side==OFT_MENU_NONE?head_hint:"Swipe an edge for controls");
     if(menu_side==OFT_MENU_LEFT||menu_side==OFT_MENU_RIGHT)lv_label_set_text(connection_label,
         setting_view.detail[0]?setting_view.detail:menu_side==OFT_MENU_LEFT?"Outer: size | Inner: fps / file type":"Drag for digital zoom");
+    else if(udp.state==OFT_UDP_READY)lv_label_set_text_fmt(connection_label,"%s\n%s",udp.shutter_detail[0]?udp.shutter_detail:udp.detail,
+        udp.head_mode&&menu_side==OFT_MENU_NONE?head_hint:"Swipe an edge for controls");
+    else if(v.state==OFT_BLE_READY&&wifi.state==OFT_NETWORK_FAULT)
+        lv_label_set_text_fmt(connection_label,"Hotspot failed (reason %d); Disconnect / Scan",wifi.last_reason);
+    else if(udp.state!=OFT_UDP_OFF)lv_label_set_text(connection_label,udp.detail);
+    else if(v.state==OFT_BLE_READY&&wifi.state==OFT_NETWORK_CONNECTED)
+        lv_label_set_text(connection_label,"BLE + Pocket hotspot connected");
+    else lv_label_set_text(connection_label,v.detail[0]?v.detail:"Testing protocol before BLE startup");
     if(active||udp.head_held)lv_obj_remove_flag(values,LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(values,LV_OBJ_FLAG_HIDDEN);
     bool choosing=v.state==OFT_BLE_SCANNING&&menu_side==OFT_MENU_NONE;
     if(choosing){lv_obj_add_flag(stick_area,LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(head_button,LV_OBJ_FLAG_HIDDEN);lv_obj_remove_flag(choices_panel,LV_OBJ_FLAG_HIDDEN);}

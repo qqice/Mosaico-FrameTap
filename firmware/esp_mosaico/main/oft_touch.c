@@ -110,6 +110,7 @@ static void poll_touch(void *arg)
             latest=s;stats.samples++;if(!s.valid)stats.errors++;
         }
         r=region;until=shadow_until;
+        if(until&&now>=until)shadow_until=0; // Run the expiry sample once (including release).
         if(last&&(uint32_t)(now-last)>stats.max_gap_us)stats.max_gap_us=(uint32_t)(now-last);
         if(shadow_reset){
             shadow_reset=false;shadow=(lease_t){0};shadow_last=0;

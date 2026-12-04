@@ -11,13 +11,17 @@ Two length-overload bridges cover upstream's int32_t declarations versus int
 definitions on the S31 newlib ABI (both32-bit, distinct C++ types). No upstream
 source or SDK file is patched. Upstream-only compilation uses C++11 and permits
 its warnings; the application keeps normal strict warnings.
-Local CMake generates copies of selected sources for optional phase-timing
-scopes and measured code-placement experiments. Thus the vendor submodule is
-unmodified, but compiled copies have explicit local instrumentation. Timers are
-disabled outside an explicit on-board replay benchmark. Benchmarks preserve an
-immutable compressed sample, hash the RGB output and do not publish replayed
-frames as live video. See the preview report for accepted/rejected experiments.
+The default build uses the pinned decoder without phase-timing hooks or picture
+pool logging. It retains upstream's picture reserve and the local PSRAM allocator.
+For bench builds only, export `OFT_H264_BENCH=1` before configuring and keep the
+same environment for the build. This enables signature-checked copies of selected
+decoder sources for phase timing and picture-pool diagnostics. Optional variants
+are `OFT_CABAC32=1` or `compact`, `OFT_CABAC_IRAM=1` (not with CABAC32), and
+`OFT_RESIDUAL_IRAM=1`. Unset these variables and reconfigure to return to default.
+The explicit on-board replay uses an immutable compressed sample and hashes RGB
+output without presenting replayed frames as live video. Per-phase replay
+counters require a bench build.
 The captured Pocket3 High-profile IDR and following P pictures decode on-board;
 this is not blanket compatibility with every High-profile stream. Compilation
 uses O3 plus upstream's no-strict-aliasing requirement. Sustained input-rate
-decoding remains unachieved; see the preview report. No SDK/camera-firmware change.
+decoding remains unachieved. No SDK/camera-firmware change.

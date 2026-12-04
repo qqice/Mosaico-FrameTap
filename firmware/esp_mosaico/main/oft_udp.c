@@ -28,7 +28,6 @@ static oft_udp_snapshot_t view;
 static oft_input_t latest_input;
 static atomic_bool stop_requested;
 static atomic_bool disconnect_requested;
-static atomic_int probe_request=-1;
 static atomic_int action_request=-1;
 static atomic_int mode_request=-1;
 static atomic_bool keyframe_requested;
@@ -47,7 +46,7 @@ static int64_t setting_send_due;
 static uint16_t subscription_sequences[OFT_SETTINGS_SUB_COUNT];static unsigned rejected_subscriptions;
 static unsigned setting_results;static bool setting_result_ok;
 static atomic_int setting_test_request=-1;
-static struct {bool active,restore_attempted,changed_ok;unsigned kind,a,b,success_base,error_base;oft_setting_action_t action;int64_t deadline,settle;} setting_test;
+static struct {bool active,restore_attempted,changed_ok;unsigned kind,a,b,success_base;oft_setting_action_t action;int64_t deadline,settle;} setting_test;
 static bool keyframe_pending;
 static uint16_t keyframe_sequence;
 static int64_t keyframe_deadline;
@@ -79,16 +78,9 @@ static int64_t deadline,next_ack,next_presence,next_heartbeat,last_heartbeat_rep
 static oft_wifi_pending_t pending_heartbeats;
 static bool registered81,enabled;
 static uint16_t registration_seq[2];static bool seen_registration[2];
-static bool probe_running,probe_zeros_pending;
-static bool probe_priming;static unsigned prime_count,probe_direction;
-static int64_t prime_due,prime_settle;
 static bool arm_pending;static unsigned arm_zero_count;static int64_t arm_due,arm_settle;
-static int64_t probe_start_us;
-typedef struct {int64_t at_us;uint8_t raw[62];} gimbal_sample_t;
-static gimbal_sample_t history[8];static unsigned history_count,history_next;
 static bool attempted; /* exactly one UDP session per Wi-Fi association */
 static oft_control_t control;
-static oft_control_t mock_control;
 static const char *TAG="oft_udp";
 void oft_udp_settings_snapshot(oft_settings_snapshot_t *out)
 {portENTER_CRITICAL(&mux);*out=settings;if(view.state!=OFT_UDP_READY)memset(&out->values,0,sizeof(out->values));portEXIT_CRITICAL(&mux);}
@@ -97,13 +89,13 @@ bool oft_udp_settings_test(unsigned kind)
 {
     if(kind>6)return false;
     oft_udp_snapshot_t u;oft_udp_snapshot(&u);oft_settings_snapshot_t s;oft_udp_settings_snapshot(&s);
-    if(u.state!=OFT_UDP_READY||u.head_held||u.action_busy||u.probe_running||u.control_state==OFT_CONTROL_ACTIVE||s.busy||u.camera.recording)return false;
+    if(u.state!=OFT_UDP_READY||u.head_held||u.action_busy||u.control_state==OFT_CONTROL_ACTIVE||s.busy||u.camera.recording)return false;
     int expected=-1;return atomic_compare_exchange_strong(&setting_test_request,&expected,(int)kind);
 }
 bool oft_udp_setting(oft_setting_action_t c,unsigned a,unsigned b)
 {
     int64_t now=esp_timer_get_time();portENTER_CRITICAL(&mux);
-    bool ok=view.state==OFT_UDP_READY&&!view.action_busy&&!view.head_held&&!view.probe_running&&!view.shutter_busy&&
+    bool ok=view.state==OFT_UDP_READY&&!view.action_busy&&!view.head_held&&!view.shutter_busy&&
         (!settings.busy||c==OFT_SET_ZOOM)&&oft_settings_can_set(&settings.values,view.camera,c,a,b,now);
     if(ok)setting_request=(typeof(setting_request)){c,a,b,now};
     else strlcpy(settings.detail,"Unavailable: mode, busy, or missing camera capability",sizeof(settings.detail));
@@ -152,17 +144,11 @@ void oft_udp_head_hold(bool held,bool new_press)
     /* Release stops camera motion. A fresh measured soft-limit indication may
        remain while HEAD is selected; mode exit/disconnect always stops haptics. */
 }
-bool oft_udp_probe(unsigned direction)
-{
-    if(direction>3)return false;
-    oft_udp_snapshot_t s;oft_udp_snapshot(&s);
-    if(s.state!=OFT_UDP_READY||s.probe_running||s.live_enabled||!s.have_gimbal)return false;
-    int expected=-1;return atomic_compare_exchange_strong(&probe_request,&expected,(int)direction);
-}
+bool oft_udp_probe(unsigned direction){(void)direction;return false;}
 bool oft_udp_action(bool flip)
 {
     oft_udp_snapshot_t s;oft_udp_snapshot(&s);
-    if(!s.live_enabled||s.state!=OFT_UDP_READY||s.probe_running||s.action_busy)return false;
+    if(!s.live_enabled||s.state!=OFT_UDP_READY||s.action_busy)return false;
     int expected=-1;return atomic_compare_exchange_strong(&action_request,&expected,flip?1:0);
 }
 static void state(oft_udp_state_t s,const char *detail)
@@ -178,22 +164,28 @@ static bool transmit(const uint8_t *data,size_t n)
         (unsigned)n,(int)sent,errno,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return sent==(ssize_t)n;
 }
+/* Called only by the UDP owner, after the caller-specific policy/encoding.
+   DUML transaction IDs advance only after successful socket transmission. */
+static bool send_duml(const uint8_t *raw,size_t n)
+{
+    uint8_t packet[128];
+    size_t count=oft_wifi_wrap(&wire,raw,n,packet,sizeof(packet));
+    if(!transmit(packet,count))return false;
+    duml_counter++;
+    return true;
+}
 static bool profile(oft_p3_command_t cmd,int yaw,int pitch,uint16_t *seq_out)
 {
     if(cmd>=OFT_P3_PHOTO&&!shutter_write_authorized)return false;
-    uint8_t raw[100],packet[128];
-    uint16_t seq=oft_wifi_duml_sequence(duml_counter);
-    /* Even a caller inside this task cannot emit motion outside the bounded
-       probe. Heartbeat only becomes available after registration and enable. */
-    bool control_gate=enabled&&(cmd==OFT_P3_CONTROL_HEARTBEAT||probe_priming||probe_running||probe_zeros_pending||OFT_P3_TOUCH_CONTROL_VALIDATED);
-    if((cmd==OFT_P3_RECENTER||cmd==OFT_P3_FLIP)&&!OFT_P3_TOUCH_CONTROL_VALIDATED)return false;
+    uint8_t raw[100];
+    uint16_t seq=duml_counter;
     size_t n=oft_p3_build(cmd,seq,yaw,pitch,raw,sizeof(raw));
-    if(!n||!oft_p3_allowed(raw,n,false,control_gate))return false;
+    /* Enable ACK gates controls, including the neutral arming/stop writes. */
+    if(!n||!oft_p3_allowed(raw,n,false,enabled))return false;
     if(cmd==OFT_P3_ENABLE)log_duml("video_09_a8_tx",raw,n);
     if(cmd>=OFT_P3_PHOTO)log_duml("physical_shutter_tx",raw,n);
-    n=oft_wifi_wrap(&wire,raw,n,packet,sizeof(packet));
-    if(!transmit(packet,n))return false;
-    duml_counter++;if(seq_out)*seq_out=seq;
+    if(!send_duml(raw,n))return false;
+    if(seq_out)*seq_out=seq;
     portENTER_CRITICAL(&mux);view.commands++;
     if(cmd==OFT_P3_STICK){
         if(yaw||pitch)view.nonzero_commands++;
@@ -201,21 +193,20 @@ static bool profile(oft_p3_command_t cmd,int yaw,int pitch,uint16_t *seq_out)
     }
     portEXIT_CRITICAL(&mux);
     if(cmd==OFT_P3_STICK){
-        char hex[201];for(size_t i=0;i<n-20;i++)snprintf(hex+2*i,3,"%02x",raw[i]);
+        char hex[201];for(size_t i=0;i<n;i++)snprintf(hex+2*i,3,"%02x",raw[i]);
         ESP_LOGI(TAG,"stick us=%lld yaw_offset=%d pitch_offset=%d frame=%s",(long long)esp_timer_get_time(),yaw,pitch,hex);
     }
-    if(cmd==OFT_P3_RECENTER||cmd==OFT_P3_FLIP)log_duml(cmd==OFT_P3_RECENTER?"action_recenter":"action_flip",raw,n-20);
+    if(cmd==OFT_P3_RECENTER||cmd==OFT_P3_FLIP)log_duml(cmd==OFT_P3_RECENTER?"action_recenter":"action_flip",raw,n);
     return true;
 }
 static bool setting_send(oft_setting_action_t c,unsigned a,unsigned b,uint16_t *seq)
 {
-    uint8_t raw[100],packet[128];uint16_t id=oft_wifi_duml_sequence(duml_counter);
+    uint8_t raw[100];uint16_t id=duml_counter;
     size_t n=oft_settings_build(c,a,b,id,raw,sizeof(raw));
     if(!n||!oft_settings_allowed(raw,n)||!enabled||view.state!=OFT_UDP_READY)return false;
     log_duml((unsigned)c<OFT_SETTINGS_SUB_COUNT?"settings_subscribe":"settings_tx",raw,n);
-    size_t count=oft_wifi_wrap(&wire,raw,n,packet,sizeof(packet));
-    if(!transmit(packet,count))return false;
-    duml_counter++;if(seq)*seq=id;
+    if(!send_duml(raw,n))return false;
+    if(seq)*seq=id;
     if((unsigned)c<OFT_SETTINGS_SUB_COUNT)subscription_sequences[c]=id;
     portENTER_CRITICAL(&mux);view.commands++;settings.sent++;portEXIT_CRITICAL(&mux);return true;
 }
@@ -373,41 +364,26 @@ static bool control_send(int y,int p,void *unused)
     }
     return sent;
 }
-static bool mock_send(int y,int p,void *unused)
-{
-    (void)unused;uint8_t raw[32];size_t n=oft_p3_build(OFT_P3_STICK,(uint16_t)view.mock_commands,y,p,raw,sizeof(raw));
-    if(!n||!oft_p3_allowed(raw,n,false,true))return false;
-    portENTER_CRITICAL(&mux);view.mock_commands++;if(!y&&!p)view.mock_zeros++;portEXIT_CRITICAL(&mux);
-    return true; /* codec/policy exercised, never reaches socket */
-}
 static void close_session(bool fault,const char *detail)
 {
-    if(probe_priming||probe_running||probe_zeros_pending||control.stop_required){
-        probe_zeros_pending=true;
+    if(control.stop_required){
         oft_control_stop(&control,true,esp_timer_get_time(),control_send,NULL);
-        /* A probe bypasses normalized mapping, so its physical send is guarded
-           by this extra zero path as well as the independent deadline. */
+        /* Keep the final redundant neutral write before closing the socket. */
         if(!profile(OFT_P3_STICK,0,0,NULL)){portENTER_CRITICAL(&mux);view.control_failures++;portEXIT_CRITICAL(&mux);fault=true;}
     }
-    probe_priming=probe_running=probe_zeros_pending=false;enabled=false;memset(&pending_heartbeats,0,sizeof(pending_heartbeats));
+    enabled=false;memset(&pending_heartbeats,0,sizeof(pending_heartbeats));
     keyframe_pending=false;atomic_store(&keyframe_requested,false);
     portENTER_CRITICAL(&mux);view.keyframe_pending=false;portEXIT_CRITICAL(&mux);
-    oft_control_stop(&mock_control,false,esp_timer_get_time(),mock_send,NULL);
     action_pending=arm_pending=false;yaw_anchor.pending=false;atomic_store(&action_request,-1);
     head_reference_valid=false;head_hold_blocked=true;oft_motion_haptic(false);
     oft_head_target_cancel(&head_target);head_camera.valid=false;head_camera_yaw.valid=false;head_result=(oft_head_result_t){0};
     portENTER_CRITICAL(&mux);view.head_limit_mask=0;portEXIT_CRITICAL(&mux);
     if(sock>=0){close(sock);sock=-1;}
-    portENTER_CRITICAL(&mux);memset(&latest_input,0,sizeof(latest_input));requested_head_hold=false;view.head_held=false;view.live_enabled=false;view.action_busy=false;view.probe_running=false;view.control_state=fault?OFT_CONTROL_FAULT:OFT_CONTROL_DISABLED;portEXIT_CRITICAL(&mux);
-    atomic_store(&probe_request,-1);state(fault?OFT_UDP_FAULT:OFT_UDP_OFF,detail);
+    portENTER_CRITICAL(&mux);memset(&latest_input,0,sizeof(latest_input));requested_head_hold=false;view.head_held=false;view.live_enabled=false;view.action_busy=false;view.control_state=fault?OFT_CONTROL_FAULT:OFT_CONTROL_DISABLED;portEXIT_CRITICAL(&mux);
+    state(fault?OFT_UDP_FAULT:OFT_UDP_OFF,detail);
 }
 static bool reply(const oft_duml_frame_t *f,uint8_t sender,uint8_t set,uint8_t id,uint16_t seq)
 {return f->sender==sender&&f->receiver==2&&f->cmd_set==set&&f->cmd_id==id&&f->sequence==seq&&(f->flags==0x80||f->flags==0xc0);}
-static void log_gimbal(const gimbal_sample_t *sample,const char *phase)
-{
-    char hex[125];for(unsigned i=0;i<62;i++)snprintf(hex+i*2,3,"%02x",sample->raw[i]);
-    ESP_LOGI(TAG,"gimbal phase=%s us=%lld duml=%s",phase,(long long)sample->at_us,hex);
-}
 static void frame_received(const oft_duml_frame_t *f,void *unused)
 {
     (void)unused;if(view.state==OFT_UDP_FAULT||view.state==OFT_UDP_OFF)return;
@@ -448,20 +424,14 @@ static void frame_received(const oft_duml_frame_t *f,void *unused)
         }
     }
     portEXIT_CRITICAL(&mux);
-    if(have_candidates&&f->raw_size==62){
-        gimbal_sample_t *sample=&history[history_next++%8];sample->at_us=esp_timer_get_time();memcpy(sample->raw,f->raw,62);
-        if(history_count<8)history_count++;
-        if(probe_start_us&&sample->at_us-probe_start_us<2500000)log_gimbal(sample,"pulse_or_after");
-    }
     if(f->sender==0x48&&f->receiver==2&&f->cmd_set==0&&(f->cmd_id==0x81||f->cmd_id==0x82)&&f->flags==0x40){
         unsigned index=f->cmd_id-0x81;
         if(seen_registration[index]&&registration_seq[index]==f->sequence)return;
         if(index&&!registered81){close_session(true,"Registration82 before81");return;}
-        uint8_t raw[100],packet[128];size_t n=oft_p3_registration_reply(f,raw,sizeof(raw));
+        uint8_t raw[100];size_t n=oft_p3_registration_reply(f,raw,sizeof(raw));
         if(!n){close_session(true,"Unexpected registration payload");return;}
-        n=oft_wifi_wrap(&wire,raw,n,packet,sizeof(packet));
-        if(!transmit(packet,n)){close_session(true,"Registration send failed");return;}
-        duml_counter++;seen_registration[index]=true;registration_seq[index]=f->sequence;
+        if(!send_duml(raw,n)){close_session(true,"Registration send failed");return;}
+        seen_registration[index]=true;registration_seq[index]=f->sequence;
         portENTER_CRITICAL(&mux);view.registrations++;portEXIT_CRITICAL(&mux);
         if(!index)registered81=true;
         else if(!view.enable_count){
@@ -489,10 +459,8 @@ static void frame_received(const oft_duml_frame_t *f,void *unused)
         last_heartbeat_reply=esp_timer_get_time();
         portENTER_CRITICAL(&mux);view.heartbeat_replies++;portEXIT_CRITICAL(&mux);
         if(view.state==OFT_UDP_ENABLE){
-            if(OFT_P3_TOUCH_CONTROL_VALIDATED){
-                arm_pending=true;arm_zero_count=0;arm_due=esp_timer_get_time();arm_settle=0;deadline=arm_due+2500000;
-                state(OFT_UDP_ARMING,"Preparing controls; release the joystick");
-            }else{deadline=0;state(OFT_UDP_READY,"Session ready; motion requires physical test");}
+            arm_pending=true;arm_zero_count=0;arm_due=esp_timer_get_time();arm_settle=0;deadline=arm_due+2500000;
+            state(OFT_UDP_ARMING,"Preparing controls; release the joystick");
         }
     }
     if(action_pending&&reply(f,4,4,0x4c,action_sequence)){
@@ -511,10 +479,10 @@ static void open_session(const char *ip)
     memset(&setting_tx,0,sizeof(setting_tx));subscription_cursor=0;subscription_due=0;setting_send_due=0;rejected_subscriptions=0;memset(subscription_sequences,0,sizeof(subscription_sequences));atomic_store(&settings_refresh,false);
     shutter=(oft_shutter_tx_t){0};shutter_cooldown=0;atomic_store(&shutter_request,0);
     portENTER_CRITICAL(&mux);view.camera=(oft_camera_state_t){0};view.shutter_busy=false;view.shutter_detail[0]=0;portEXIT_CRITICAL(&mux);
-    memset(&wire,0,sizeof(wire));memset(&parser,0,sizeof(parser));oft_control_init(&control);oft_control_init(&mock_control);
+    memset(&wire,0,sizeof(wire));memset(&parser,0,sizeof(parser));oft_control_init(&control);
     portENTER_CRITICAL(&mux);
-    control.blocked_gesture=mock_control.blocked_gesture=latest_input.gesture;
-    control.have_blocked_gesture=mock_control.have_blocked_gesture=true;
+    control.blocked_gesture=latest_input.gesture;
+    control.have_blocked_gesture=true;
     portEXIT_CRITICAL(&mux);
     action_pending=arm_pending=false;action_cooldown=0;
     yaw_anchor.pending=false;yaw_limit_shift=0;
@@ -522,8 +490,7 @@ static void open_session(const char *ip)
     head_reference_valid=false;head_hold_blocked=true;oft_head_target_cancel(&head_target);
     atomic_store(&head_new_press,false);
     duml_counter=0;registered81=enabled=false;memset(seen_registration,0,sizeof(seen_registration));
-    memset(&pending_heartbeats,0,sizeof(pending_heartbeats));last_heartbeat_reply=0;probe_priming=probe_running=probe_zeros_pending=false;
-    history_count=history_next=0;probe_start_us=0;
+    memset(&pending_heartbeats,0,sizeof(pending_heartbeats));last_heartbeat_reply=0;
     portENTER_CRITICAL(&mux);bool head_mode=view.head_mode;memset(&view,0,sizeof(view));view.head_mode=head_mode;view.started_us=esp_timer_get_time();memset(&latest_input,0,sizeof(latest_input));portEXIT_CRITICAL(&mux);
     uint16_t id=(uint16_t)(esp_random()%65535+1),seed=(uint16_t)(esp_random()&0xfff8);
     oft_wifi_init(&wire,id,seed);
@@ -544,17 +511,17 @@ static void open_session(const char *ip)
 static void receive_packet(const uint8_t *p,size_t n)
 {
     oft_wifi_packet_t v;
-    if(!oft_wifi_parse(p,n,&v)||v.session!=wire.session){portENTER_CRITICAL(&mux);view.invalid_packets++;portEXIT_CRITICAL(&mux);return;}
+    if(!oft_wifi_parse_session(&wire,p,n,&v)){portENTER_CRITICAL(&mux);view.invalid_packets++;portEXIT_CRITICAL(&mux);return;}
     int64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&mux);view.packets++;view.bytes+=n;view.last_packet_us=now;portEXIT_CRITICAL(&mux);
     if(view.state==OFT_UDP_HANDSHAKE){
-        if(!oft_wifi_handshake_accepted(&wire,p,n))return;
+        if(!oft_wifi_handshake_accepted(&v))return;
         state(OFT_UDP_REGISTER,"Registering application");deadline=now+5000000;next_ack=now;next_presence=now+1000000;
         if(!profile(OFT_P3_OPEN,0,0,NULL)||!profile(OFT_P3_PRESENCE,0,0,NULL))close_session(true,"Application open failed");
         return;
     }
     if(v.type==0)return; /* delayed duplicate handshake response */
-    if(!oft_wifi_observe(&wire,p,n)){
+    if(!oft_wifi_observe(&wire,&v)){
         portENTER_CRITICAL(&mux);view.ambiguous_status++;portEXIT_CRITICAL(&mux);return;
     }
     if(v.type==1&&view.zero_commands&&(uint16_t)(wire.peer-last_zero_transport_sequence)<0x8000){
@@ -626,31 +593,6 @@ static void timers(int64_t now)
             state(OFT_UDP_READY,"LIVE ready / release to stop");
         }
     }
-    if(probe_priming){
-        if(prime_count<3&&now>=prime_due){
-            if(!profile(OFT_P3_STICK,0,0,NULL)){close_session(true,"Probe priming center failed");return;}
-            prime_count++;prime_due=now+50000;
-            if(prime_count==3)prime_settle=now+500000;
-        }else if(prime_count==3&&now>=prime_settle){
-            if(!view.zero_receipt_confirmed||history_count<4){close_session(true,"Priming receipt/telemetry missing");return;}
-            for(unsigned i=0;i<history_count;i++)log_gimbal(&history[(history_next-history_count+i)%8],"before");
-            probe_priming=false;probe_running=true;probe_start_us=esp_timer_get_time();
-            int y=probe_direction<2?(probe_direction==0?32:-32):0;
-            int p=probe_direction>=2?(probe_direction==2?32:-32):0;
-            if(!profile(OFT_P3_STICK,y,p,NULL)){close_session(true,"Probe nonzero send failed");return;}
-        }
-    }
-    if(probe_running&&now-probe_start_us>=200000){
-        if(!profile(OFT_P3_STICK,0,0,NULL)){close_session(true,"Probe zero send failed");return;}
-        portENTER_CRITICAL(&mux);view.first_zero_delay_us=(uint32_t)(now-probe_start_us);portEXIT_CRITICAL(&mux);
-        probe_running=false;probe_zeros_pending=true;
-    }
-    if(probe_zeros_pending&&now-probe_start_us>=500000){
-        if(!profile(OFT_P3_STICK,0,0,NULL)){close_session(true,"Probe redundant zero failed");return;}
-        probe_zeros_pending=false;
-        portENTER_CRITICAL(&mux);view.probe_running=false;view.probe_done=true;view.control_state=OFT_CONTROL_DISABLED;portEXIT_CRITICAL(&mux);
-        ESP_LOGI(TAG,"probe complete; three priming zeros, one nonzero, two stop zeros; requires visual acceptance");
-    }
 }
 static void manager(void *unused)
 {
@@ -713,13 +655,12 @@ static void manager(void *unused)
             head_result=oft_head_target_step(&head_target,held,at,motion.orientation,motion.sample_us,
                 (view.state==OFT_UDP_READY&&in_profile?head_camera:(oft_head_camera_t){0}),bounds,head_now);
             float yaw=head_result.active?head_target.direction.yaw:0,pitch=head_result.active?head_target.direction.pitch:0;
-            bool guard=false; /* No arbitrary per-press15-degree window. */
             if(head_result.release_required){
                 oft_head_target_cancel(&head_target);head_hold_blocked=true;head_result.active=false;
             }
             unsigned limits=oft_head_limit_status(head_camera,bounds,head_now,view.state==OFT_UDP_READY&&in_profile&&!action_pending);
             oft_motion_haptic(limits!=0);
-            unsigned status=wanted|(held<<1)|(ready<<2)|(head_result.active<<3)|(guard<<4)|(head_hold_blocked<<5)|(limits<<6);
+            unsigned status=wanted|(held<<1)|(ready<<2)|(head_result.active<<3)|(head_hold_blocked<<5)|(limits<<6);
             if(status!=head_log_status||new_press){
                 const char *reason=!wanted?"released":!ready?"imu_not_ready":head_now-at>=250000?"input_timeout":
                     action_pending||yaw_anchor.pending?"action_or_center_alignment":head_hold_blocked?"feedback_or_repress_required":limits?"soft_limit":"tracking";
@@ -732,15 +673,10 @@ static void manager(void *unused)
             portENTER_CRITICAL(&mux);view.head_held=held;view.head_sensor_ready=ready;view.head_release_required=head_hold_blocked;
             view.head_sensor_calibrated=motion.bias_ready;
             view.head_yaw_held=head_result.active&&head_target.direction.near_vertical;
-            view.head_yaw_deg=yaw;view.head_pitch_deg=pitch;view.head_tracking=head_result.active;view.head_trial_guard=guard;
+            view.head_yaw_deg=yaw;view.head_pitch_deg=pitch;view.head_tracking=head_result.active;
             view.head_limit_mask=limits;
             view.head_camera_yaw=head_camera.yaw;view.head_camera_pitch=head_camera.pitch;
             view.head_target_yaw=head_result.target_yaw;view.head_target_pitch=head_result.target_pitch;portEXIT_CRITICAL(&mux);
-        }
-        int request=atomic_exchange(&probe_request,-1);
-        if(request>=0&&view.state==OFT_UDP_READY&&!probe_priming&&!probe_running&&!probe_zeros_pending){
-            probe_priming=true;probe_direction=(unsigned)request;prime_count=0;prime_due=esp_timer_get_time();prime_settle=0;probe_start_us=0;
-            portENTER_CRITICAL(&mux);view.probe_running=true;view.probe_done=false;view.control_state=OFT_CONTROL_ACTIVE;portEXIT_CRITICAL(&mux);
         }
         for(unsigned batch=0;batch<64&&sock>=0;batch++){
             ssize_t n=recv(sock,rx,sizeof(rx),MSG_DONTWAIT);
@@ -768,7 +704,7 @@ static void manager(void *unused)
                 ESP_LOGI(TAG,"shutter result=%d action=%u %s",result,shutter.action,detail);
             }
             if(deadline&&now>=deadline)close_session(true,"UDP startup response timeout");
-            if(view.state==OFT_UDP_READY&&!probe_priming&&!probe_running&&!probe_zeros_pending){
+            if(view.state==OFT_UDP_READY){
                 oft_input_t input;portENTER_CRITICAL(&mux);input=latest_input;portEXIT_CRITICAL(&mux);
                 if(view.head_mode){
                     if(!oft_head_servo_input(head_result,oft_head_servo_default(),
@@ -777,16 +713,15 @@ static void manager(void *unused)
                         input=(oft_input_t){.timestamp_us=now};
                     }
                 }
-                oft_control_t *c=OFT_P3_TOUCH_CONTROL_VALIDATED?&control:&mock_control;
                 /* Sample time after the cross-core snapshot: a newer GUI
                    event must not look like a future timestamp and false-fault. */
                 int64_t input_now=esp_timer_get_time();
                 bool link_fresh=view.last_packet_us&&input_now-view.last_packet_us<=300000;
-                oft_control_tick(c,&input,!action_pending&&link_fresh,input_now,OFT_P3_TOUCH_CONTROL_VALIDATED?control_send:mock_send,NULL);
-                portENTER_CRITICAL(&mux);view.control_state=c->state;portEXIT_CRITICAL(&mux);
-                if(OFT_P3_TOUCH_CONTROL_VALIDATED&&c->state==OFT_CONTROL_FAULT)close_session(true,"Input/link watchdog or send fault");
+                oft_control_tick(&control,&input,!action_pending&&link_fresh,input_now,control_send,NULL);
+                portENTER_CRITICAL(&mux);view.control_state=control.state;portEXIT_CRITICAL(&mux);
+                if(control.state==OFT_CONTROL_FAULT)close_session(true,"Input/link watchdog or send fault");
                 int action=atomic_exchange(&action_request,-1);
-                if(action>=0&&OFT_P3_TOUCH_CONTROL_VALIDATED&&!action_pending&&now>=action_cooldown&&view.state==OFT_UDP_READY){
+                if(action>=0&&!action_pending&&now>=action_cooldown&&view.state==OFT_UDP_READY){
                     head_reference_valid=false;head_hold_blocked=true;
                     oft_motion_haptic(false);
                     oft_head_target_cancel(&head_target);head_result.active=false;

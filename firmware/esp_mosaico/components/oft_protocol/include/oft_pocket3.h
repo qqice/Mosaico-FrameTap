@@ -1,8 +1,6 @@
 #pragma once
 #include "oft_duml.h"
 #include "oft_head_target.h"
-/* Four directions and stop confirmed by owner, 2026-09-06; see firmware README. */
-#define OFT_P3_TOUCH_CONTROL_VALIDATED 1
 
 typedef enum {
     OFT_P3_OPEN, OFT_P3_BLE_HEARTBEAT, OFT_P3_PAIR_STATUS, OFT_P3_PAIR_ACK,

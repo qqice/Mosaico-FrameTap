@@ -26,9 +26,11 @@ typedef struct {
     /* Bounded passive status snapshots:04/27 and04/38. Raw semantics unknown. */
     uint8_t gimbal_status_frame[2][96],gimbal_status_size[2];
     int64_t gimbal_status_us[2];
-    bool probe_running,probe_done;
-    bool zero_receipt_confirmed;uint32_t first_zero_delay_us;
-    bool live_enabled;unsigned mock_commands,mock_zeros,action_count;
+    bool zero_receipt_confirmed,live_enabled;unsigned action_count;
+    /* Legacy CDC fields read by main.c; always zero in production. */
+    bool probe_done,head_trial_guard;
+    uint32_t first_zero_delay_us;
+    unsigned mock_commands,mock_zeros;
     bool action_busy;
     bool settings_busy;
     oft_camera_state_t camera;bool shutter_busy;unsigned shutter_sent,shutter_errors;
@@ -38,7 +40,7 @@ typedef struct {
     bool head_yaw_held;
     float head_yaw_deg,head_pitch_deg;
     float head_camera_yaw,head_camera_pitch,head_target_yaw,head_target_pitch;
-    bool head_tracking,head_trial_guard;
+    bool head_tracking;
     unsigned head_limit_mask;
     bool head_yaw_aligned;float head_yaw_shift;
     oft_control_state_t control_state;
@@ -48,9 +50,7 @@ void oft_udp_snapshot(oft_udp_snapshot_t *out);
 void oft_udp_input(const oft_input_t *input);
 void oft_udp_stop(void);
 void oft_udp_disconnect(void);
-/* Bring-up only (live UI must be disabled). One explicit low-output 200ms
-   probe, direction0..3=yaw+/yaw-/pitch+/pitch-.
-   No public raw-write or unrestricted live-arm interface in bring-up image. */
+/* Legacy CDC entry point; production rejects every probe request. */
 bool oft_udp_probe(unsigned direction);
 bool oft_udp_action(bool flip);
 bool oft_udp_shutter(int64_t physical_press_us);

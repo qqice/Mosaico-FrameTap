@@ -23,7 +23,7 @@ static void test_wifi_golden(void)
     TEST_ASSERT_EQUAL_UINT(sizeof(handshake),n);TEST_ASSERT_EQUAL_HEX8_ARRAY(handshake,raw,n);
     TEST_ASSERT_FALSE(oft_wifi_init(&s,0,0));TEST_ASSERT_FALSE(oft_wifi_init(&s,1,3));
     TEST_ASSERT_TRUE(oft_wifi_init(&s,0x7055,0x90a0));s.message_counter=0xc0;
-    n=oft_p3_build(OFT_P3_STICK,oft_wifi_duml_sequence(0xb742),0,0,duml,sizeof(duml));
+    n=oft_p3_build(OFT_P3_STICK,0xb742,0,0,duml,sizeof(duml));
     n=oft_wifi_wrap(&s,duml,n,raw,sizeof(raw));
     TEST_ASSERT_EQUAL_UINT(sizeof(center),n);TEST_ASSERT_EQUAL_HEX8_ARRAY(center,raw,n);
     oft_wifi_packet_t v;TEST_ASSERT_TRUE(oft_wifi_parse(raw,n,&v));
@@ -32,29 +32,36 @@ static void test_wifi_golden(void)
 }
 static void test_wifi_flow_and_resynchronization(void)
 {
-    oft_wifi_session_t s;uint8_t raw[80],ack[40];
+    oft_wifi_session_t s;oft_wifi_packet_t v;uint8_t raw[80],ack[40];
     oft_wifi_init(&s,0x7055,0x8300);s.peer=0x82d0;
-    TEST_ASSERT_TRUE(oft_wifi_observe(&s,status,sizeof(status)));
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,status,sizeof(status),&v));
+    TEST_ASSERT_TRUE(oft_wifi_observe(&s,&v));
     TEST_ASSERT_EQUAL_HEX16(0x82d8,s.peer);
     const uint8_t expected[]={0x22,0x80,0x55,0x70,0,0,4,0x83,
       0xa8,0x82,0xa8,0x82,0,0,0,0,0xc8,0x82,0xc8,0x82,0,0,0,0,0xd8,0x82,0,0x83,0,0,0,0,0,0};
     size_t n=oft_wifi_ack(&s,ack,sizeof(ack));TEST_ASSERT_EQUAL_UINT(34,n);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(expected,ack,n);
     memcpy(raw,status,sizeof(status));raw[26]+=8;
-    TEST_ASSERT_FALSE(oft_wifi_observe(&s,raw,sizeof(status))); /* ambiguous range */
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,raw,sizeof(status),&v));
+    TEST_ASSERT_FALSE(oft_wifi_observe(&s,&v)); /* mismatched sequence echoes */
+    raw[24]=raw[26]=0x08;raw[25]=raw[27]=0x83;
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,raw,sizeof(status),&v));
+    TEST_ASSERT_FALSE(oft_wifi_observe(&s,&v)); /* peer claims sequence 0x8308 > last sent */
     memcpy(raw,status,sizeof(status));raw[32]=1;
-    TEST_ASSERT_FALSE(oft_wifi_observe(&s,raw,sizeof(status))); /* bad inner length */
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,raw,sizeof(status),&v));
+    TEST_ASSERT_FALSE(oft_wifi_observe(&s,&v)); /* bad inner length */
     memcpy(raw,center,sizeof(center));raw[6]=3;wire_checksum(raw);
-    TEST_ASSERT_TRUE(oft_wifi_observe(&s,raw,sizeof(center)));
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,raw,sizeof(center),&v));
+    TEST_ASSERT_TRUE(oft_wifi_observe(&s,&v));
     TEST_ASSERT_EQUAL_HEX16(0x82d8,s.peer); /* regression: reply sequence is not peer ACK */
     TEST_ASSERT_EQUAL_HEX16(0x90a8,s.reply_received);
-    raw[2]^=1;wire_checksum(raw);TEST_ASSERT_FALSE(oft_wifi_observe(&s,raw,sizeof(center)));
+    raw[2]^=1;wire_checksum(raw);TEST_ASSERT_FALSE(oft_wifi_parse_session(&s,raw,sizeof(center),&v));
 }
 static void test_wifi_sequence_wrap_and_rejected_send(void)
 {
     oft_wifi_session_t s;uint8_t raw[100],duml[32];oft_wifi_init(&s,1,0xfff0);s.message_counter=255;
-    size_t n=oft_p3_build(OFT_P3_PRESENCE,oft_wifi_duml_sequence(0x1234),0,0,duml,sizeof(duml));
-    TEST_ASSERT_EQUAL_HEX16(0x1234,oft_wifi_duml_sequence(0x1234));
+    size_t n=oft_p3_build(OFT_P3_PRESENCE,0x1234,0,0,duml,sizeof(duml));
+    /* The codec already emits the numeric DUML sequence little-endian. */
     TEST_ASSERT_EQUAL_HEX8(0x34,duml[6]);TEST_ASSERT_EQUAL_HEX8(0x12,duml[7]);
     TEST_ASSERT_EQUAL_UINT(0,oft_wifi_wrap(&s,duml,n,raw,2));
     TEST_ASSERT_EQUAL_HEX16(0xfff8,s.next_sequence);
@@ -121,9 +128,12 @@ static void test_handshake_and_registration_boundaries(void)
 {
     oft_wifi_session_t s;oft_wifi_init(&s,0x7055,0x82a8);
     uint8_t ack[]={9,0x80,0x55,0x70,0,0,0,0xac,1};
-    TEST_ASSERT_TRUE(oft_wifi_handshake_accepted(&s,ack,sizeof(ack)));
-    ack[8]=0;TEST_ASSERT_FALSE(oft_wifi_handshake_accepted(&s,ack,sizeof(ack)));
-    ack[8]=1;ack[2]^=1;wire_checksum(ack);TEST_ASSERT_FALSE(oft_wifi_handshake_accepted(&s,ack,sizeof(ack)));
+    oft_wifi_packet_t v;
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,ack,sizeof(ack),&v));
+    TEST_ASSERT_TRUE(oft_wifi_handshake_accepted(&v));
+    ack[8]=0;TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,ack,sizeof(ack),&v));
+    TEST_ASSERT_FALSE(oft_wifi_handshake_accepted(&v));
+    ack[8]=1;ack[2]^=1;wire_checksum(ack);TEST_ASSERT_FALSE(oft_wifi_parse_session(&s,ack,sizeof(ack),&v));
     uint8_t raw[100],out[100],payload[64]={0};oft_duml_frame_t f,r;
     size_t n=oft_duml_encode(raw,sizeof(raw),0x48,2,0x1234,0x40,0,0x81,payload,64);
     TEST_ASSERT_TRUE(oft_duml_decode(raw,n,&f));
@@ -138,13 +148,16 @@ static void test_handshake_and_registration_boundaries(void)
 }
 static void test_media_receipt_does_not_advance_operator(void)
 {
-    oft_wifi_session_t s;oft_wifi_init(&s,0x7055,0x8300);s.peer=0x82d0;
-    TEST_ASSERT_TRUE(oft_wifi_observe(&s,status,sizeof(status)));
+    oft_wifi_session_t s;oft_wifi_packet_t v;oft_wifi_init(&s,0x7055,0x8300);s.peer=0x82d0;
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,status,sizeof(status),&v));
+    TEST_ASSERT_TRUE(oft_wifi_observe(&s,&v));
     uint8_t packet[sizeof(center)],ack[40];memcpy(packet,center,sizeof(packet));packet[6]=2;wire_checksum(packet);
-    TEST_ASSERT_TRUE(oft_wifi_observe(&s,packet,sizeof(packet)));TEST_ASSERT_EQUAL_HEX16(0x82d8,s.peer);
+    TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,packet,sizeof(packet),&v));
+    TEST_ASSERT_TRUE(oft_wifi_observe(&s,&v));TEST_ASSERT_EQUAL_HEX16(0x82d8,s.peer);
     TEST_ASSERT_EQUAL_HEX16(0x90a8,s.media_received);
     TEST_ASSERT_EQUAL_UINT(34,oft_wifi_ack(&s,ack,sizeof(ack)));TEST_ASSERT_EQUAL_HEX8(0xa8,ack[8]);TEST_ASSERT_EQUAL_HEX8(0x90,ack[9]);
-    packet[4]=0xa0;wire_checksum(packet);TEST_ASSERT_TRUE(oft_wifi_observe(&s,packet,sizeof(packet)));
+    packet[4]=0xa0;wire_checksum(packet);TEST_ASSERT_TRUE(oft_wifi_parse_session(&s,packet,sizeof(packet),&v));
+    TEST_ASSERT_TRUE(oft_wifi_observe(&s,&v));
     TEST_ASSERT_EQUAL_HEX16(0x90a8,s.media_received); /* out-of-order receipt */
 }
 static void test_pending_heartbeat_loss_does_not_block_next(void)

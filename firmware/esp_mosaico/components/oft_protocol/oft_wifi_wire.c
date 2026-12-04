@@ -16,6 +16,10 @@ bool oft_wifi_parse(const uint8_t *p,size_t n,oft_wifi_packet_t *v)
     if(check)return false;
     *v=(oft_wifi_packet_t){get16(p+2),get16(p+4),p[6],p,n};return true;
 }
+bool oft_wifi_parse_session(const oft_wifi_session_t *s,const uint8_t *p,size_t n,oft_wifi_packet_t *v)
+{
+    return oft_wifi_parse(p,n,v)&&v->session==s->session;
+}
 bool oft_wifi_init(oft_wifi_session_t *s,uint16_t session,uint16_t seed)
 {
     if(!s||!session||(seed&7))return false;
@@ -41,19 +45,18 @@ size_t oft_wifi_handshake(const oft_wifi_session_t *s,uint8_t *out,size_t cap)
     out[20]=0;out[21]=0;out[22]=1;out[23]=0x90;
     memcpy(out+24,capabilities,sizeof(capabilities));return n;
 }
-bool oft_wifi_handshake_accepted(const oft_wifi_session_t *s,const uint8_t *p,size_t n)
+bool oft_wifi_handshake_accepted(const oft_wifi_packet_t *v)
 {
-    oft_wifi_packet_t v;return s&&oft_wifi_parse(p,n,&v)&&v.session==s->session&&v.type==0&&n==9&&p[8]==1;
+    return v->type==0&&v->size==9&&v->raw[8]==1;
 }
 static void forward(uint16_t *old,uint16_t value)
 {
     uint16_t delta=value-*old;if(delta&&delta<0x8000)*old=value;
 }
-bool oft_wifi_observe(oft_wifi_session_t *s,const uint8_t *p,size_t n)
+bool oft_wifi_observe(oft_wifi_session_t *s,const oft_wifi_packet_t *v)
 {
-    oft_wifi_packet_t v;
-    if(!s||!oft_wifi_parse(p,n,&v)||v.session!=s->session)return false;
-    if(v.type==1){
+    const uint8_t *p=v->raw;size_t n=v->size;
+    if(v->type==1){
         if(n<34||n!=34u+get16(p+32)||get16(p+24)!=get16(p+26))return false;
         uint16_t peer=get16(p+26),outstanding=s->last_sent-peer;
         if(outstanding>=0x8000||(outstanding&7))return false;
@@ -63,11 +66,11 @@ bool oft_wifi_observe(oft_wifi_session_t *s,const uint8_t *p,size_t n)
         if(!s->have_reply)s->reply_received=get16(p+18);
         s->have_status=true;return true;
     }
-    if(v.type==2||v.type==3){
+    if(v->type==2||v->type==3){
         if(n<20)return false;
-        uint16_t value=v.sequence&0xfff8;
-        uint16_t *received=v.type==2?&s->media_received:&s->reply_received;
-        bool *have=v.type==2?&s->have_media:&s->have_reply;
+        uint16_t value=v->sequence&0xfff8;
+        uint16_t *received=v->type==2?&s->media_received:&s->reply_received;
+        bool *have=v->type==2?&s->have_media:&s->have_reply;
         if(!*have)*received=value;else forward(received,value);
         *have=true;return true;
     }
@@ -92,10 +95,6 @@ size_t oft_wifi_wrap(oft_wifi_session_t *s,const uint8_t *duml,size_t n,uint8_t 
     put16(out+16,0x100|s->message_counter);memcpy(out+20,duml,n);
     s->last_sent=s->next_sequence;s->next_sequence+=8;s->message_counter++;return n+20;
 }
-/* The local C DUML codec writes its numeric sequence little endian already.
-   Python swaps only because its DUML codec writes numeric sequences big endian.
-   Swapping again here changes captured wire 01 00,02 00 into 00 01,00 02. */
-uint16_t oft_wifi_duml_sequence(uint16_t c){return c;}
 void oft_wifi_pending_add(oft_wifi_pending_t *p,uint16_t seq)
 {
     unsigned slot=p->next++%4;p->sequence[slot]=seq;p->used[slot]=true;

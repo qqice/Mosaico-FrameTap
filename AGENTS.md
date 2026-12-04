@@ -1,4 +1,4 @@
-# OpenFrameTap Mosaico
+# Mosaico-FrameTap
 
 This repository is the independent ESP-Mosaico V1.0 / ESP32-S31 firmware.
 Read README.md, docs/build.md and docs/development.md before changes.

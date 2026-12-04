@@ -1,4 +1,4 @@
-# ESP-Mosaico firmware
+# Mosaico-FrameTap firmware
 
 Native ESP-IDF 6.1 firmware for the esp32s31 preview target.
 See the [project README](../../README.md), [build guide](../../docs/build.md)

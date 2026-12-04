@@ -471,7 +471,7 @@ void oft_ui_create(void)
         lv_obj_set_style_radius(guide,0,0);
         lv_obj_remove_flag(guide,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
     }
-    label(screen,"OpenFrameTap",5);
+    label(screen,"Mosaico-FrameTap",5);
     status_label=label(screen,"BLE starting",66);lv_obj_set_width(status_label,440);lv_obj_set_style_text_align(status_label,LV_TEXT_ALIGN_CENTER,0);
     values=label(screen,"Connecting",392);
     preview_image=lv_image_create(screen);lv_obj_align(preview_image,LV_ALIGN_TOP_MID,0,141);

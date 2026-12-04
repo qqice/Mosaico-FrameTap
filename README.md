@@ -1,8 +1,8 @@
-# OpenFrameTap Mosaico
+# Mosaico-FrameTap
 
 **把 ESP-Mosaico 变成 DJI Osmo Pocket 3 的独立触摸遥控器。**
 
-OpenFrameTap Mosaico 是一个运行在 **ESP-Mosaico V1.0 / ESP32-S31** 上的实验性相机控制固件。无需手机或 Linux 开发板作为运行主机，即可连接 Pocket 3，使用触摸摇杆、相对姿态头追和实体拍摄键，并查看相机状态与低帧率图像预览。
+Mosaico-FrameTap 是一个运行在 **ESP-Mosaico V1.0 / ESP32-S31** 上的实验性相机控制固件。无需手机或 Linux 开发板作为运行主机，即可连接 Pocket 3，使用触摸摇杆、相对姿态头追和实体拍摄键，并查看相机状态与低帧率图像预览。
 
 本项目源自 OpenFrameTap 的 ROCK 4D 实现，但采用独立的 ESP-IDF / FreeRTOS / LVGL 技术栈。**仅实现 Pocket 3 的常规模式：Mosaico 加入相机自己的 2.4 GHz 热点，不使用外部路由器或 RTMP 直播。**
 

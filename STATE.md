@@ -1,4 +1,4 @@
-# OpenFrameTap Mosaico · Orca 状态卡
+# Mosaico-FrameTap · Orca 状态卡
 
 ## 1. 项目目标与技术栈
 - 将 ESP-Mosaico V1.0 做成 DJI Osmo Pocket 3 的独立触摸遥控器；BLE 建立会话，随后加入相机 2.4 GHz SoftAP，经 UDP 控制。
@@ -28,7 +28,7 @@
   ./scripts/mosaico.ps1 build
   ```
 
-- 2026-12-04 实跑：`configure` 和 `build` 均退出 0，生成 2,327,248 字节的应用镜像；编译有警告，无失败。
+- 改名前基线（2026-12-04）实跑：`configure` 和 `build` 均退出 0，生成 2,327,248 字节的应用镜像；编译有警告，无失败。改名后的镜像名为 `mosaico_frametap.bin`，本轮未重建。
 - 证据：`artifacts/mosaico/logs/` 下的 `20261204-230652-configure.txt`、`20261204-230812-build.txt`（本地忽略，不随 Worktree 复制）。
 - 本轮未连接/操作相机、未烧录、未运行 MCU Unity；编译检查不等于板端或实机验收。
 

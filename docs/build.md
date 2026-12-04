@@ -78,5 +78,8 @@ esptool 的芯片核验、烧录摘要与哈希结果应保留。
 BOOT / 电源下载流程。重新核验芯片和端口后再刷写，不执行 eFuse、
 加密或安全启动变更。
 
-构建产物、ELF / BIN / map、串口日志与诊断数据位于 `artifacts/mosaico/`，
+Mosaico-FrameTap 应用镜像名为 `mosaico_frametap.bin`。构建产物、ELF / BIN / map、串口日志与诊断数据位于 `artifacts/mosaico/`，
 默认不提交。此仓库未附带可直接发布的固件二进制包。
+
+本地仓库改名或移动后，旧 CMake 缓存仍引用原路径。下次构建前先将旧
+`artifacts/mosaico/build/` 移到私有归档位置，再运行 `configure` 和 `build`；日志可以保留。

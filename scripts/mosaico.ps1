@@ -58,7 +58,7 @@ switch ($Action) {
         # USB metadata probes use a RAM stub: never send ROM-only commands to it.
         $flashArgs=Get-Content (Join-Path $build 'app-flash_args')
         $images=@($flashArgs | Where-Object { $_ -match '^0x' })
-        if ($images.Count -ne 1 -or $images[0] -notmatch '^0x20000 openframetap_mosaico.bin$') {
+        if ($images.Count -ne 1 -or $images[0] -notmatch '^0x20000 mosaico_frametap.bin$') {
             throw 'Refusing a flash argument file outside the verified application partition.'
         }
         Push-Location $build
@@ -87,5 +87,5 @@ switch ($Action) {
     }
 }
 $code=$LASTEXITCODE
-Write-Host "[OpenFrameTap] $Action exit=$code log=$log"
+Write-Host "[Mosaico-FrameTap] $Action exit=$code log=$log"
 exit $code

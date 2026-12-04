@@ -96,8 +96,9 @@ def capture(args, uart, path, request=None):
     command=f"selftest {request}" if args.selftest else action_command(args)
     probe_accepted=False;probe_complete=False;probe_receipt=False
     probe_nonzero=0;probe_zero=0;pending=b"";drop_partial=False
+    # pyserial write() has a deadline; flush()/tcdrain() does not.
     if command:
-        uart.write((command+"\n").encode("ascii"));uart.flush()
+        uart.write((command+"\n").encode("ascii"))
     start=time.monotonic();end=start+args.seconds;phase=0;marker_ack=False
     guide_yaw=None;guide_yaw_at=0;pose_ready_previous=None;guide_clock_us=0;guide_sample_us=0
     if guided:
@@ -112,7 +113,7 @@ def capture(args, uart, path, request=None):
                 if args.guided_selfie_pitch and name in ("selfieU","selfieD"):
                     if guide_yaw is None or abs(guide_yaw)<150 or time.monotonic()-guide_yaw_at>2 or not guide_clock_us or abs(guide_clock_us-guide_sample_us)>2000000:
                         raise SystemExit(f"目标朝向未就绪或反馈过期（yaw={guide_yaw}），停止指导。请勿开始动作；不按按钮次数推断朝向。")
-                uart.write(("mark-"+name+"\n").encode("ascii"));uart.flush()
+                uart.write(("mark-"+name+"\n").encode("ascii"))
                 print(f"\n[{at:03d}/{args.seconds}s] {instruction}",flush=True);phase+=1
             try:
                 data=uart.read(4096)
@@ -188,7 +189,7 @@ def main(argv=None):
     root=Path(__file__).resolve().parent.parent/"artifacts/mosaico/logs"
     root.mkdir(parents=True,exist_ok=True)
     path=root/(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-cdc.txt")
-    uart=serial.Serial(port=None,baudrate=1200 if args.enter_download else 115200,timeout=.2)
+    uart=serial.Serial(port=None,baudrate=1200 if args.enter_download else 115200,timeout=.2,write_timeout=2.0)
     uart.port=port;uart.dtr=True;uart.rts=False
     print(f"CDC port={port} log={path} download_request={args.enter_download}",flush=True)
     try:

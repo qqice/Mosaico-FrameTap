@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 import socket
 import struct
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from mosaico_dump_common import DumpError, receive_dump
 
@@ -34,7 +36,7 @@ class CaptureTests(unittest.TestCase):
         rx = io.BytesIO(transcript)
         tx = io.BytesIO()
         # Fragment actual wire bytes, including the response tag and CR/LF.
-        uart = SimpleNamespace(read=lambda n: rx.read(min(n, 11)), write=tx.write, flush=tx.flush)
+        uart = SimpleNamespace(read=lambda n: rx.read(min(n, 11)), write=tx.write)
         result, err, log = self.capture(args, uart)
         self.assertEqual(tx.getvalue(), f"selftest {REQUEST}\n".encode())
         self.assertEqual(log, transcript)
@@ -60,6 +62,27 @@ class CaptureTests(unittest.TestCase):
                 rc, err = self.selftest(wire, timeout=.02)
                 self.assertNotEqual(rc, 0)
                 self.assertIn("No result for selftest request", err)
+
+    def test_command_write_timeout_is_configured_and_propagates(self):
+        def blocked_write(data):
+            self.assertEqual(data, b"ble-scan\n")
+            raise TimeoutError("serial write timed out")
+
+        uart = SimpleNamespace(open=lambda: None, write=blocked_write, close_count=0)
+        def open_serial(**options):
+            self.assertEqual(options["write_timeout"], 2.0)
+            return uart
+        def close_serial():
+            uart.close_count += 1
+        uart.close = close_serial
+        ports = SimpleNamespace(comports=lambda: [SimpleNamespace(vid=0x303A, device="offline")])
+        modules = {"serial": SimpleNamespace(Serial=open_serial),
+                   "serial.tools": SimpleNamespace(list_ports=ports)}
+        with TemporaryDirectory() as root, redirect_stdout(io.StringIO()), patch.dict(sys.modules, modules):
+            with patch.object(serial_cli, "__file__", str(Path(root) / "scripts/mosaico-serial.py")):
+                with self.assertRaisesRegex(TimeoutError, "serial write timed out"):
+                    serial_cli.main(["--ble-scan"])
+        self.assertEqual(uart.close_count, 1)
 
     def test_download_read_exception_is_not_success(self):
         args = serial_cli.parse_args(["--enter-download"])

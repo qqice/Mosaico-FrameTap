@@ -1,16 +1,17 @@
 #include <stdio.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
-#include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include "esp_vfs.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_cdc_acm.h"
-#include "tinyusb_console.h"
 #include "soc/lp_system_reg.h"
 #include "oft_board.h"
 #include "oft_ble.h"
@@ -26,28 +27,136 @@
 #include "tusb.h"
 #include "unity.h"
 #include <string.h>
-#include <unistd.h>
 
 void setUp(void) {}
 void tearDown(void) {}
 void oft_protocol_run_selftests(void);
 esp_err_t oft_network_stop_status(bool arm);
-void __wrap_unity_putc(int c) { putchar(c); }
-void __wrap_unity_flush(void) { fflush(stdout); }
+#define CDC_PORT TINYUSB_CDC_ACM_0
+#ifdef OFT_CABAC32
+enum { REQUIRED_TESTS = 79 };
+#else
+enum { REQUIRED_TESTS = 78 };
+#endif
 
-static volatile bool download_requested;
+typedef struct {
+    unsigned count, failed, ignored, next_problem, problems;
+    const char *problem[REQUIRED_TESTS];
+} protocol_report_t;
+
+static protocol_report_t boot_tests, manual_tests;
+static protocol_report_t *test_report;
+
+/* Discard pass chatter. On failure/ignore Unity flushes before resetting the
+   current test flags. RUN_TEST supplies a static string for the test name. */
+void __wrap_unity_putc(int c) { (void)c; }
+void __wrap_unity_flush(void)
+{
+    if((Unity.CurrentTestFailed||Unity.CurrentTestIgnored)&&
+       test_report->problems<REQUIRED_TESTS)
+        test_report->problem[test_report->problems++]=Unity.CurrentTestName;
+}
+
+static bool run_protocol_tests(protocol_report_t *report)
+{
+    test_report=report;
+    report->problems=report->next_problem=0;
+    oft_protocol_run_selftests();
+    report->count=Unity.NumberOfTests;
+    report->failed=Unity.TestFailures;
+    report->ignored=Unity.TestIgnores;
+    return report->count>=REQUIRED_TESTS&&!report->failed&&!report->ignored;
+}
+
+static SemaphoreHandle_t cdc_tx_lock, boot_rx_done;
+static atomic_uint cdc_tx_short, cdc_tx_dropped;
+static unsigned cdc_boot_rx_dropped;
+static uint8_t cdc_rx[CFG_TUD_CDC_RX_BUFSIZE];
+static bool boot_rx_partial;
+
+static size_t cdc_try_write(const void *data, size_t size, bool whole)
+{
+    if(xSemaphoreTake(cdc_tx_lock,0)!=pdTRUE)return 0;
+    size_t sent=0;
+    if(tud_cdc_n_connected(CDC_PORT)){
+        if(!whole||tud_cdc_n_write_available(CDC_PORT)>=size)
+            sent=tinyusb_cdcacm_write_queue(CDC_PORT,data,size);
+        tud_cdc_n_write_flush(CDC_PORT); // Kick IN, never wait for the host.
+    }
+    xSemaphoreGive(cdc_tx_lock);
+    return sent;
+}
+
+static void cdc_account_write(size_t size, size_t sent)
+{
+    if(sent<size){
+        atomic_fetch_add_explicit(&cdc_tx_short,1,memory_order_relaxed);
+        atomic_fetch_add_explicit(&cdc_tx_dropped,size-sent,memory_order_relaxed);
+    }
+}
+
+static int cdc_vfs_open(const char *path, int flags, int mode)
+{
+    (void)path;(void)flags;(void)mode;
+    return 0;
+}
+static int cdc_vfs_close(int fd) { (void)fd;return 0; }
+static int cdc_vfs_stat(int fd, struct stat *st)
+{
+    (void)fd;
+    memset(st,0,sizeof(*st));
+    st->st_mode=S_IFCHR;
+    return 0;
+}
+static ssize_t cdc_vfs_write(int fd, const void *data, size_t size)
+{
+    (void)fd;
+    // One batched FIFO write (at most its available space); no TX retry in stdio.
+    cdc_account_write(size,cdc_try_write(data,size,false));
+    return size; // Best-effort log sink: count drops rather than make libc retry.
+}
+
+static void cdc_console_start(void)
+{
+    static const esp_vfs_fs_ops_t ops={
+        .open=cdc_vfs_open,.close=cdc_vfs_close,.fstat=cdc_vfs_stat,.write=cdc_vfs_write,
+    };
+    cdc_tx_lock=xSemaphoreCreateMutex();
+    boot_rx_done=xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(cdc_tx_lock&&boot_rx_done?ESP_OK:ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_vfs_register_fs("/dev/oftcdc",&ops,ESP_VFS_FLAG_STATIC,NULL));
+    ESP_ERROR_CHECK(freopen("/dev/oftcdc","w",stdout)&&freopen("/dev/oftcdc","w",stderr)
+                    ?ESP_OK:ESP_FAIL);
+    ESP_ERROR_CHECK(setvbuf(stdout,NULL,_IOLBF,BUFSIZ)==0?ESP_OK:ESP_FAIL);
+}
+
+static size_t cdc_read_batch(void)
+{
+    return tud_cdc_n_ready(CDC_PORT)?tud_cdc_n_read(CDC_PORT,cdc_rx,sizeof(cdc_rx)):0;
+}
+
+// Only the startup task reads RX until the last pre-loop drain is complete.
+static void cdc_drain_boot_rx(void)
+{
+    size_t size=cdc_read_batch();
+    cdc_boot_rx_dropped+=size;
+    if(size)boot_rx_partial=cdc_rx[size-1]!='\n';
+}
+
+static atomic_bool download_requested;
 static unsigned download_stage;
 static int64_t download_deadline;
-static volatile bool early_boot=true;
+static atomic_bool early_boot=true;
 static void early_download_watch(void *unused)
 {
     (void)unused;
-    while(early_boot){
-        // No radios have started in this phase. Preserve a recovery path even
-        // when a future display constructor or board selftest aborts startup.
-        if(download_requested){REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG,LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);esp_restart();}
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
+    do {
+        // After radio bring-up begins only app_main may request ROM download.
+        if(early_boot&&download_requested){REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG,LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);esp_restart();}
+        cdc_drain_boot_rx();
+    } while(!ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(10)));
+    cdc_drain_boot_rx(); // Final FIFO-sized read also rearms HS bulk OUT.
+    xSemaphoreGive(boot_rx_done);
     vTaskDelete(NULL);
 }
 static void coding_changed(int itf, cdcacm_event_t *event)
@@ -60,14 +169,27 @@ static void coding_changed(int itf, cdcacm_event_t *event)
     }
 }
 
-static bool protocol_tests_passed(void)
+typedef enum { CDC_READY, BOARD_READY, UI_READY, TESTS_DONE, LOOP_READY, STAGE_COUNT } boot_stage_t;
+static const char *const stage_names[STAGE_COUNT]={"cdc_ready","board_ready","ui_ready","tests_done","loop_ready"};
+static boot_stage_t boot_stage;
+static int64_t stage_ms[STAGE_COUNT]={-1,-1,-1,-1,-1};
+
+static void record_stage(boot_stage_t stage)
 {
-#ifdef OFT_CABAC32
-    const unsigned required_tests=79;
-#else
-    const unsigned required_tests=78;
-#endif
-    return Unity.NumberOfTests>=required_tests&&!Unity.TestFailures&&!Unity.TestIgnores;
+    boot_stage=stage;
+    stage_ms[stage]=esp_timer_get_time()/1000;
+    printf("OFT_BOOT_STAGE stage=%s ms=%" PRId64 " tests=%u failures=%u ignored=%u\n",
+           stage_names[stage],stage_ms[stage],boot_tests.count,boot_tests.failed,boot_tests.ignored);
+    fflush(stdout);
+}
+
+static void report_test_problem(protocol_report_t *report, const char *run)
+{
+    if(!report->problems)return;
+    unsigned i=report->next_problem;
+    printf("OFT_PROTOCOL_PROBLEM run=%s case=%u/%u name=%s\n",
+           run,i+1,report->problems,report->problem[i]);
+    report->next_problem=(i+1)%report->problems;
 }
 
 static void serial_selftest(const char *request)
@@ -79,12 +201,19 @@ static void serial_selftest(const char *request)
         puts("OFT_TEST_REFUSED disconnect camera and wait for decoder release first");
         result="refused";
     }else{
-        oft_protocol_run_selftests();
-        result=protocol_tests_passed()?"pass":"fail";
+        result=run_protocol_tests(&manual_tests)?"pass":"fail";
     }
     if(request){
-        printf("OFT_SELFTEST request=%s result=%s\n",request,result);
-        fflush(stdout);
+        // Keep the receipt on its own line even if preceding telemetry was cut.
+        char reply[80];
+        size_t size=snprintf(reply,sizeof(reply),"\nOFT_SELFTEST request=%s result=%s\n",request,result);
+        size_t sent=0;
+        for(unsigned i=0;i<4;i++){
+            sent=cdc_try_write(reply,size,true);
+            if(sent||i==3)break;
+            vTaskDelay(1);
+        }
+        cdc_account_write(size,sent);
     }
 }
 
@@ -213,17 +342,27 @@ void app_main(void)
     ESP_ERROR_CHECK(tinyusb_driver_install(&usb));
     const tinyusb_config_cdcacm_t cdc = {.callback_line_coding_changed = coding_changed};
     ESP_ERROR_CHECK(tinyusb_cdcacm_init(&cdc));
-    ESP_ERROR_CHECK(tinyusb_console_init(TINYUSB_CDC_ACM_0));
-    if(xTaskCreatePinnedToCore(early_download_watch,"oft_early_usb",2048,NULL,6,NULL,0)!=pdPASS)ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+    cdc_console_start();
+    TaskHandle_t early_watch;
+    if(xTaskCreatePinnedToCore(early_download_watch,"oft_early_usb",2048,NULL,6,&early_watch,0)!=pdPASS)ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+    record_stage(CDC_READY);
     vTaskDelay(pdMS_TO_TICKS(3000)); // Enumerate CDC before display/tests; explicit1200-baud recovery stays available.
     esp_err_t board_result=oft_board_display_start();
+    if(board_result==ESP_OK){
+        // The board call creates the LVGL UI before it returns; flushes are tracked separately.
+        record_stage(BOARD_READY);
+        record_stage(UI_READY);
+    }else{
+        printf("OFT_BOARD init=%s\n",esp_err_to_name(board_result));
+    }
     esp_chip_info_t chip;
     esp_chip_info(&chip);
-    oft_protocol_run_selftests();
+    bool tests_passed=run_protocol_tests(&boot_tests);
+    record_stage(TESTS_DONE);
     bool ble_started=false;
     esp_err_t radio_result=ESP_ERR_INVALID_STATE;
     early_boot=false;
-    if(board_result==ESP_OK&&protocol_tests_passed()){
+    if(board_result==ESP_OK&&tests_passed){
         esp_err_t motion_result=oft_motion_start();
         printf("OFT_MOTION start=%s\n",esp_err_to_name(motion_result));
         printf("OFT_PERIPHERALS start=%s\n",esp_err_to_name(oft_peripherals_start()));
@@ -235,7 +374,13 @@ void app_main(void)
         if(radio_result==ESP_OK)radio_result=oft_udp_start();
         if(radio_result==ESP_OK)oft_video_start();
     }
-    static char command[64];size_t command_size=0;bool discard_command=false;
+    xTaskNotifyGive(early_watch);
+    ESP_ERROR_CHECK(xSemaphoreTake(boot_rx_done,pdMS_TO_TICKS(100))==pdTRUE?ESP_OK:ESP_ERR_TIMEOUT);
+    static char command[64];size_t command_size=0;
+    // Never interpret the continuation of a line drained before readiness.
+    bool discard_command=boot_rx_partial;
+    record_stage(LOOP_READY);
+    int64_t next_status=0;
     while (true) {
         if (download_requested) {
             oft_motion_haptic(false);
@@ -264,10 +409,9 @@ void app_main(void)
                 download_requested=false;download_stage=0;
             }
         }
-        /* TinyUSB VFS is non-blocking. An explicit command lets the host retain
-           every test result; USB enumeration alone is not a test trigger. */
-        for(unsigned i=0;i<32;i++) {
-            char c;if(read(STDIN_FILENO,&c,1)!=1)break;
+        size_t received=cdc_read_batch();
+        for(size_t i=0;i<received;i++){
+            char c=(char)cdc_rx[i];
             if(c=='\n'){
                 if(!discard_command){
                     if(command_size&&command[command_size-1]=='\r')command_size--;
@@ -275,9 +419,26 @@ void app_main(void)
                     serial_dispatch(command);
                 }
                 command_size=0;discard_command=false;
-            }else if(c!='\0'&&command_size<sizeof(command)-1)command[command_size++]=c;
+            }else if(!discard_command&&c!='\0'&&command_size<sizeof(command)-1)command[command_size++]=c;
             else discard_command=true;
         }
+        if(esp_timer_get_time()<next_status){
+            vTaskDelay(2);
+            continue;
+        }
+        printf("\nOFT_BOOT stage=%s cdc_ready_ms=%" PRId64 " board_ready_ms=%" PRId64
+               " tests_done_ms=%" PRId64 " ui_ready_ms=%" PRId64 " loop_ready_ms=%" PRId64
+               " boot_tests=%u boot_failures=%u boot_ignored=%u tx_short=%u tx_drop_bytes=%u boot_rx_drop_bytes=%u"
+               " board_error=%s target=esp32s31 cores=%u revision=%u uptime_ms=%" PRId64 " heap=%u min_heap=%u\n",
+               stage_names[boot_stage],stage_ms[CDC_READY],stage_ms[BOARD_READY],stage_ms[TESTS_DONE],
+               stage_ms[UI_READY],stage_ms[LOOP_READY],boot_tests.count,boot_tests.failed,boot_tests.ignored,
+               atomic_load(&cdc_tx_short),atomic_load(&cdc_tx_dropped),cdc_boot_rx_dropped,
+               esp_err_to_name(board_result),chip.cores,chip.revision,esp_timer_get_time()/1000,
+               (unsigned)esp_get_free_heap_size(),(unsigned)esp_get_minimum_free_heap_size());
+        const protocol_report_t *latest=manual_tests.count?&manual_tests:&boot_tests;
+        printf("OFT_PROTOCOL tests=%u failures=%u ignored=%u\n",latest->count,latest->failed,latest->ignored);
+        report_test_problem(&boot_tests,"boot");
+        report_test_problem(&manual_tests,"manual");
         static oft_video_snapshot_t preview;oft_video_snapshot(&preview);
         static oft_udp_snapshot_t video_udp;oft_udp_snapshot(&video_udp);
         printf("OFT_MEMORY psram_mhz=%d cpu_mhz=%d\n",CONFIG_SPIRAM_SPEED,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
@@ -306,9 +467,6 @@ void app_main(void)
             preview.ready,preview.busy,preview.packets,preview.queue_drops,preview.units,preview.assembly_drops,preview.invalid,preview.attempts,
             (unsigned long)preview.nal_mask,(unsigned)preview.au_bytes,preview.decoder_result,preview.width,preview.height,preview.decode_ms,
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),preview.detail);
-        printf("OFT_BOOT stage=display board_error=%s target=esp32s31 cores=%u revision=%u uptime_ms=%" PRId64 " heap=%u min_heap=%u\n",
-               esp_err_to_name(board_result),chip.cores, chip.revision, esp_timer_get_time()/1000,
-               (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
         oft_display_stats_t display=oft_board_display_stats();
         oft_touch_stats_t touch_stats;oft_touch_stats(&touch_stats);
         printf("OFT_INPUT_TIMING poll_max_us=%u errors=%u render_max_us=%u render_last_us=%u head_press=%u head_release=%u\n",(unsigned)touch_stats.max_gap_us,(unsigned)touch_stats.errors,(unsigned)display.render_max_us,(unsigned)display.render_last_us,(unsigned)touch_stats.head_presses,(unsigned)touch_stats.head_releases);
@@ -374,9 +532,8 @@ void app_main(void)
             motion.mag_rhall[0],motion.mag_rhall[1],
             (long long)((esp_timer_get_time()-motion.mag_sample_us[0])/1000),
             (long long)((esp_timer_get_time()-motion.mag_sample_us[1])/1000));
-        printf("OFT_PROTOCOL tests=%u failures=%u ignored=%u\n",
-            (unsigned)Unity.NumberOfTests,(unsigned)Unity.TestFailures,(unsigned)Unity.TestIgnores);
         fflush(stdout);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        next_status=esp_timer_get_time()+1000000;
+        vTaskDelay(2);
     }
 }

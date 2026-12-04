@@ -14,7 +14,10 @@
 - `scripts/mosaico.sh` / `scripts/mosaico.ps1`：受限构建；Windows 的烧录入口仅写 factory 应用。串口诊断与安全边界见 `docs/`。
 
 ## 3. 当前已完成进度
-- P0 从 main `7f7c4b4` 开始；OpenH264 gitlink 保持 `652bdb7`。构建、配置与停机路径解绑；`partition-info` 合并为 `partition-scan` 的兼容别名。
+- macmini 本地 `main` 已从 `7f7c4b4` 快进到 P0 `00925d6`；OpenH264 gitlink 保持 `652bdb7`。未推送。
+- P1-A（#07/#08/#09/#10/#19、`main.c` 的 #12）：Unity 测试源与显式调用共用清单，保留无线启动门控；CDC 每行精确匹配有界命令表。
+- `--selftest` 只接受本次请求标记，失败、忽略、拒绝或超时均非零；旧 `OFT_PROTOCOL` 周期字段不变。指导模式以枚举派生的 `OFT_UDP_STATUS state=fault` 判错。
+- `--enter-download` 仅请求恢复，断连或未验证 ROM 都非零，仍须重新核验芯片与端口。预览 BMP 和样本 H.264 共用限时、限长、去重、SHA-256 与独占写盘接收器。
 - 源码已有设备选择/重连、摇杆、相对头追、回中/翻转、实体拍摄键、规格/变焦、状态与 HEAD 模式低帧率预览。
 - 250 ms 输入 watchdog、释放/取消停止、有界队列与单 writer 已有实现；无线断开不能保证停止包送达。
 - 78 项 MCU 通过及实机动作来自历史验收（见 `docs/development.md`），不是本轮复测。
@@ -30,12 +33,14 @@
   ./scripts/mosaico.sh build
   ```
 
-- macmini：两条命令均退出 0；`artifacts/mosaico/build/mosaico_frametap.bin` 为 2,063,392 字节（0x1f7c20），离线 image-info 检查 ESP32-S31、校验和及镜像哈希有效。
+- P1-A macmini：`configure` / `build` 均退出 0；`artifacts/mosaico/build/mosaico_frametap.bin` 为 2,062,512 字节（0x1f78b0）。
+- P1-A `python3 -m py_compile` 通过；`python3 -m unittest discover -s scripts -v` 通过 13 项离线脚本测试。
+- P0 镜像 2,063,392 字节（0x1f7c20），当时离线 image-info 检查 ESP32-S31、校验和及镜像哈希有效。
 - 生成配置：分区表 0x9000、factory 0x20000（应用参数唯一写入地址）、TCP/IP/UDP 邮箱 64/64、Octal PSRAM 200 MHz、rollback 关闭；单独配置将 UDP 邮箱改为 63 时按预期拒绝。
 - 依赖管理器重解算：`dependencies.lock` 仅 IDF 6.1.0 → 6.2.0；组件版本和哈希不变。不需要 BMI270、OpenH264 或 lwIP 兼容补丁；未改 `oft_video.cpp` 或 SDK 源码。
 - 6.2 将内部/DMA 池保留移到 `PRE_APP_MAIN` 优先级 110：在启动栈堆回收（100）后、任务 watchdog 初始化（120）前，保留 98304 字节；实际运行内存余量待板端验证。
 - 6.2 的 `BOOTLOADER_APP_ROLLBACK` 默认开（旧 `…_ENABLE` 变为应用自行确认模式别名），本项目显式关闭；只有 factory 应用，保留原厂 bootloader/otadata，不写新 bootloader。
-- 私有证据均在 `artifacts/mosaico/`：`eim-release-v6.2-{github,env}.log`、`idf62-{configure,build,guard-negative}.log`。
+- 私有证据均在 `artifacts/mosaico/`：P1-A `p1a-{configure,build}.log`；P0 `eim-release-v6.2-{github,env}.log`、`idf62-{configure,build,guard-negative}.log`。
 - 本轮未在 Windows 运行包装器，未做串口/烧录、板端 Unity 或相机实机验收。
 
 ## 5. 已知坑点与当前阻塞项

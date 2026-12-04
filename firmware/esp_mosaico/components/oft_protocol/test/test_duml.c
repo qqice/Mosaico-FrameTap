@@ -72,34 +72,26 @@ static void test_stream_resynchronization(void)
    be discarded, producing a misleading zero-test run. */
 void oft_protocol_run_selftests(void)
 {
-    void oft_wifi_profile_selftests(void);
-    void oft_control_selftests(void);
-    void oft_orientation_selftests(void);
-    void oft_head_target_selftests(void);
-    void oft_media_selftests(void);
+#define OFT_PROTOCOL_SUITE(run) void run(void);
+#include "protocol_suites.inc"
+#undef OFT_PROTOCOL_SUITE
     void oft_video_selftests(void);
     void oft_motion_selftests(void);
     void oft_touch_selftests(void);
-    void oft_capture_selftests(void);
     void oft_ui_geometry_selftests(void);
     void oft_gauge_selftests(void);
-    void oft_settings_selftests(void);
     UNITY_BEGIN();
     RUN_TEST(test_crc_and_encoding);
     RUN_TEST(test_corruption_and_unknown_fields);
     RUN_TEST(test_maximum_frame);
     RUN_TEST(test_stream_resynchronization);
-    oft_wifi_profile_selftests();
-    oft_control_selftests();
-    oft_orientation_selftests();
-    oft_head_target_selftests();
-    oft_media_selftests();
+#define OFT_PROTOCOL_SUITE(run) run();
+#include "protocol_suites.inc"
+#undef OFT_PROTOCOL_SUITE
     oft_video_selftests();
     oft_motion_selftests();
     oft_touch_selftests();
-    oft_capture_selftests();
     oft_ui_geometry_selftests();
     oft_gauge_selftests();
-    oft_settings_selftests();
     UNITY_END();
 }

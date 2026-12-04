@@ -1,12 +1,19 @@
+# These tests also call board/application code: build them only as part of main.
+# Each suite name supplies both its source path and its explicit runner call.
+set(test_dir "../components/oft_protocol/test")
+set(test_sources "${test_dir}/test_duml.c")
+set(protocol_suites wifi_profile control orientation head_target media capture settings)
+set(suite_calls "")
+foreach(suite IN LISTS protocol_suites)
+    list(APPEND test_sources "${test_dir}/test_${suite}.c")
+    string(APPEND suite_calls "OFT_PROTOCOL_SUITE(oft_${suite}_selftests)\n")
+endforeach()
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/protocol_suites.inc" CONTENT "${suite_calls}")
+endif()
+
 idf_component_register(SRCS "main.c" "oft_board.c" "oft_ui.c" "oft_ui_geometry.c" "oft_touch.c" "oft_peripherals.c" "oft_gauge.c" "oft_ble.c" "oft_network.c" "oft_udp.c" "oft_rx_queue.c" "oft_motion.c" "oft_video.cpp"
-    "../components/oft_protocol/test/test_duml.c"
-    "../components/oft_protocol/test/test_wifi_profile.c"
-    "../components/oft_protocol/test/test_capture.c"
-    "../components/oft_protocol/test/test_settings.c"
-    "../components/oft_protocol/test/test_control.c"
-    "../components/oft_protocol/test/test_orientation.c"
-    "../components/oft_protocol/test/test_head_target.c"
-    "../components/oft_protocol/test/test_media.c" INCLUDE_DIRS "."
+    ${test_sources} INCLUDE_DIRS "." PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}"
     REQUIRES esp_system esp_timer heap soc esp_driver_gpio esp_driver_spi esp_driver_i2c esp_lcd unity oft_protocol oft_sensors oft_openh264 mbedtls bt nvs_flash esp_wifi esp_event esp_netif)
 # Route Unity through the same USB VFS as application logs, without patching IDF.
 set_source_files_properties(oft_video.cpp PROPERTIES COMPILE_OPTIONS "-O3")

@@ -23,7 +23,6 @@
 #include "oft_peripherals.h"
 #include "oft_gauge.h"
 #include "oft_video.h"
-#include "esp_heap_caps.h"
 #include "tusb.h"
 #include "unity.h"
 #include <string.h>
@@ -61,6 +60,151 @@ static void coding_changed(int itf, cdcacm_event_t *event)
     }
 }
 
+static bool protocol_tests_passed(void)
+{
+#ifdef OFT_CABAC32
+    const unsigned required_tests=79;
+#else
+    const unsigned required_tests=78;
+#endif
+    return Unity.NumberOfTests>=required_tests&&!Unity.TestFailures&&!Unity.TestIgnores;
+}
+
+static void serial_selftest(const char *request)
+{
+    oft_udp_snapshot_t udp;oft_udp_snapshot(&udp);
+    oft_video_snapshot_t video;oft_video_snapshot(&video);
+    const char *result;
+    if(udp.state!=OFT_UDP_OFF||video.busy||heap_caps_get_free_size(MALLOC_CAP_SPIRAM)<3000000){
+        puts("OFT_TEST_REFUSED disconnect camera and wait for decoder release first");
+        result="refused";
+    }else{
+        oft_protocol_run_selftests();
+        result=protocol_tests_passed()?"pass":"fail";
+    }
+    if(request){
+        printf("OFT_SELFTEST request=%s result=%s\n",request,result);
+        fflush(stdout);
+    }
+}
+
+typedef enum {
+    SERIAL_CALL, SERIAL_SELFTEST, SERIAL_REFRESH, SERIAL_HEAD_MODE,
+    SERIAL_GAUGE, SERIAL_SETTINGS_TEST, SERIAL_SETTINGS_MODE, SERIAL_LATENCY,
+    SERIAL_TRACE_ARM, SERIAL_BENCH, SERIAL_LOSS_TEST, SERIAL_BURST,
+    SERIAL_UI_HOLD, SERIAL_UI_MENU, SERIAL_HAPTIC_DOUBLE, SERIAL_PROBE,
+} serial_action_t;
+
+typedef struct {
+    const char *name;
+    serial_action_t action;
+    union {
+        void (*call)(void);
+        unsigned number;
+        bool enabled;
+        struct { oft_gauge_action_t action; const char *label; } gauge;
+    } arg;
+} serial_command_t;
+
+static const serial_command_t serial_commands[]={
+    {"selftest", SERIAL_SELFTEST, {0}},
+    {"preview-dump", SERIAL_CALL, {.call=oft_video_dump}},
+    {"sample-dump", SERIAL_CALL, {.call=oft_video_sample_dump}},
+    {"video-keyframe", SERIAL_REFRESH, {.number=0}},
+    {"video-live", SERIAL_REFRESH, {.number=5000}},
+    {"video-fast", SERIAL_REFRESH, {.number=3000}},
+    {"video-quick", SERIAL_REFRESH, {.number=2000}},
+    {"video-1500", SERIAL_REFRESH, {.number=1500}},
+    {"video-1200", SERIAL_REFRESH, {.number=1200}},
+    {"video-1000", SERIAL_REFRESH, {.number=1000}},
+    {"video-off", SERIAL_CALL, {.call=oft_video_stop_refresh}},
+    /* Page lifecycle only: no Hold gesture or nonzero motion. */
+    {"video-show", SERIAL_HEAD_MODE, {.enabled=true}},
+    {"video-hide", SERIAL_HEAD_MODE, {.enabled=false}},
+    {"ble-scan", SERIAL_CALL, {.call=oft_ble_rescan}},
+    {"gauge-audit", SERIAL_GAUGE, {.gauge={OFT_GAUGE_AUDIT,"audit"}}},
+    {"gauge-access", SERIAL_GAUGE, {.gauge={OFT_GAUGE_ACCESS_RESTORE,"access_restore"}}},
+    {"gauge-apply", SERIAL_GAUGE, {.gauge={OFT_GAUGE_APPLY,"apply"}}},
+    {"gauge-restore", SERIAL_GAUGE, {.gauge={OFT_GAUGE_RESTORE,"restore"}}},
+    {"gauge-history", SERIAL_GAUGE, {.gauge={OFT_GAUGE_HISTORY,"history"}}},
+    {"gauge-model", SERIAL_GAUGE, {.gauge={OFT_GAUGE_MODEL,"model"}}},
+    {"settings-refresh", SERIAL_CALL, {.call=oft_udp_settings_refresh}},
+    {"settings-video-test", SERIAL_SETTINGS_TEST, {.number=0}},
+    {"settings-zoom-test", SERIAL_SETTINGS_TEST, {.number=1}},
+    {"settings-photo-test", SERIAL_SETTINGS_TEST, {.number=2}},
+    {"settings-photo-file-test", SERIAL_SETTINGS_TEST, {.number=3}},
+    {"settings-photo-size-test", SERIAL_SETTINGS_TEST, {.number=4}},
+    {"settings-hd-test", SERIAL_SETTINGS_TEST, {.number=5}},
+    {"settings-27k-test", SERIAL_SETTINGS_TEST, {.number=6}},
+    {"settings-mode-photo", SERIAL_SETTINGS_MODE, {.number=5}},
+    {"settings-mode-video", SERIAL_SETTINGS_MODE, {.number=1}},
+    {"video-fresh", SERIAL_LATENCY, {.enabled=true}},
+    {"video-balance", SERIAL_LATENCY, {.enabled=false}},
+    {"video-trace-on", SERIAL_TRACE_ARM, {0}},
+    {"video-trace", SERIAL_CALL, {.call=oft_video_trace_dump}},
+    {"video-bench", SERIAL_BENCH, {0}},
+    {"video-loss-test", SERIAL_LOSS_TEST, {0}},
+    {"video-burst", SERIAL_BURST, {.number=3}},
+    {"video-burst6", SERIAL_BURST, {.number=6}},
+    {"video-idr", SERIAL_CALL, {.call=oft_video_idr_only}},
+    {"ui-hold-test", SERIAL_UI_HOLD, {0}},
+    {"ui-menu-test", SERIAL_UI_MENU, {0}},
+    {"haptic-double-test", SERIAL_HAPTIC_DOUBLE, {0}},
+    {"haptic-test", SERIAL_CALL, {.call=oft_motion_haptic_test}},
+    {"probe-yaw+", SERIAL_PROBE, {.number=0}},
+    {"probe-yaw-", SERIAL_PROBE, {.number=1}},
+    {"probe-pitch+", SERIAL_PROBE, {.number=2}},
+    {"probe-pitch-", SERIAL_PROBE, {.number=3}},
+};
+
+static void serial_dispatch(char *line)
+{
+    /* A marker is timestamp-only; its text cannot encode an action. */
+    if(strncmp(line,"mark-",5)==0){
+        const char *name=line+5;
+        if(*name&&strspn(name,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==strlen(name))
+            printf("OFT_MARK us=%lld name=%s\n",(long long)esp_timer_get_time(),name);
+        return;
+    }
+    char *request=strchr(line,' ');
+    if(request)*request++='\0';
+    for(size_t i=0;i<sizeof(serial_commands)/sizeof(serial_commands[0]);i++){
+        const serial_command_t *cmd=&serial_commands[i];
+        if(strcmp(line,cmd->name)!=0)continue;
+        /* Only selftest takes an argument, and only an opaque host token. */
+        if(request&&(cmd->action!=SERIAL_SELFTEST||strlen(request)!=16||
+            strspn(request,"0123456789abcdef")!=16))return;
+        switch(cmd->action){
+        case SERIAL_CALL:cmd->arg.call();break;
+        case SERIAL_SELFTEST:serial_selftest(request);break;
+        case SERIAL_REFRESH:{
+            unsigned interval=cmd->arg.number;
+            bool accepted=oft_video_refresh(interval);
+            if(interval)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=%u\n",accepted,interval);
+            else printf("OFT_VIDEO_REQUEST accepted=%d\n",accepted);
+            break;
+        }
+        case SERIAL_HEAD_MODE:oft_udp_head_mode(cmd->arg.enabled);break;
+        case SERIAL_GAUGE:
+            printf("OFT_GAUGE request=%s accepted=%d\n",cmd->arg.gauge.label,oft_gauge_request(cmd->arg.gauge.action));break;
+        case SERIAL_SETTINGS_TEST:printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(cmd->arg.number));break;
+        case SERIAL_SETTINGS_MODE:printf("OFT_SETTINGS_MODE accepted=%d\n",oft_udp_setting(OFT_SET_MODE,cmd->arg.number,0));break;
+        case SERIAL_LATENCY:oft_video_latency_mode(cmd->arg.enabled);break;
+        case SERIAL_TRACE_ARM:printf("OFT_VIDEO_TRACE armed=%d\n",oft_video_trace_arm());break;
+        case SERIAL_BENCH:printf("OFT_BENCH_REQUEST accepted=%d\n",oft_video_benchmark());break;
+        case SERIAL_LOSS_TEST:printf("OFT_VIDEO_LOSS_TEST accepted=%d\n",oft_video_loss_test());break;
+        case SERIAL_BURST:
+            printf("OFT_VIDEO_BURST accepted=%d maximum=%u seconds=120\n",oft_video_burst_trial(cmd->arg.number),cmd->arg.number);break;
+        case SERIAL_UI_HOLD:printf("OFT_UI_HOLD_REQUEST accepted=%d\n",oft_ui_hold_test());break;
+        case SERIAL_UI_MENU:printf("OFT_UI_MENU_REQUEST accepted=%d\n",oft_ui_menu_test());break;
+        case SERIAL_HAPTIC_DOUBLE:
+            oft_motion_head_ack(true);puts("OFT_HAPTIC_DOUBLE started=1 camera_input=0");break;
+        case SERIAL_PROBE:printf("OFT_PROBE request=%u accepted=%d\n",cmd->arg.number,oft_udp_probe(cmd->arg.number));break;
+        }
+        return;
+    }
+}
+
 /* Tests gate radio startup; live control also requires profile, session,
    heartbeat, priming-center receipt and a fresh physical touch gesture. */
 void app_main(void)
@@ -76,16 +220,10 @@ void app_main(void)
     esp_chip_info_t chip;
     esp_chip_info(&chip);
     oft_protocol_run_selftests();
-    bool protocol_tests_ran=true;
     bool ble_started=false;
     esp_err_t radio_result=ESP_ERR_INVALID_STATE;
     early_boot=false;
-#ifdef OFT_CABAC32
-    const unsigned required_tests=79;
-#else
-    const unsigned required_tests=78;
-#endif
-    if(board_result==ESP_OK&&Unity.NumberOfTests>=required_tests&&!Unity.TestFailures&&!Unity.TestIgnores){
+    if(board_result==ESP_OK&&protocol_tests_passed()){
         esp_err_t motion_result=oft_motion_start();
         printf("OFT_MOTION start=%s\n",esp_err_to_name(motion_result));
         printf("OFT_PERIPHERALS start=%s\n",esp_err_to_name(oft_peripherals_start()));
@@ -128,84 +266,18 @@ void app_main(void)
         }
         /* TinyUSB VFS is non-blocking. An explicit command lets the host retain
            every test result; USB enumeration alone is not a test trigger. */
-        bool run_tests=false,run_dump=false;
         for(unsigned i=0;i<32;i++) {
             char c;if(read(STDIN_FILENO,&c,1)!=1)break;
-            if(c=='\r')continue;
-            if(c=='\n') {
-                command[command_size]='\0';
-                if(!discard_command && strcmp(command,"selftest")==0)run_tests=true;
-                if(!discard_command && strcmp(command,"preview-dump")==0)run_dump=true;
-                if(!discard_command && strcmp(command,"video-keyframe")==0)printf("OFT_VIDEO_REQUEST accepted=%d\n",oft_video_refresh(0));
-                if(!discard_command && strcmp(command,"video-live")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=5000\n",oft_video_refresh(5000));
-                if(!discard_command && strcmp(command,"video-fast")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=3000\n",oft_video_refresh(3000));
-                if(!discard_command && strcmp(command,"video-quick")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=2000\n",oft_video_refresh(2000));
-                if(!discard_command && strcmp(command,"video-1500")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=1500\n",oft_video_refresh(1500));
-                if(!discard_command && strcmp(command,"video-1200")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=1200\n",oft_video_refresh(1200));
-                if(!discard_command && strcmp(command,"video-1000")==0)printf("OFT_VIDEO_REQUEST accepted=%d interval_ms=1000\n",oft_video_refresh(1000));
-                if(!discard_command && strcmp(command,"video-off")==0)oft_video_stop_refresh();
-                /* UI lifecycle diagnostics: switch pages only; never press Hold
-                   or generate nonzero motion input. Uses the normal mode path. */
-                if(!discard_command && strcmp(command,"video-show")==0)oft_udp_head_mode(true);
-                if(!discard_command && strcmp(command,"ble-scan")==0)oft_ble_rescan();
-                if(!discard_command && strcmp(command,"gauge-audit")==0)printf("OFT_GAUGE request=audit accepted=%d\n",oft_gauge_request(OFT_GAUGE_AUDIT));
-                if(!discard_command && strcmp(command,"gauge-access")==0)printf("OFT_GAUGE request=access_restore accepted=%d\n",oft_gauge_request(OFT_GAUGE_ACCESS_RESTORE));
-                if(!discard_command && strcmp(command,"gauge-apply")==0)printf("OFT_GAUGE request=apply accepted=%d\n",oft_gauge_request(OFT_GAUGE_APPLY));
-                if(!discard_command && strcmp(command,"gauge-restore")==0)printf("OFT_GAUGE request=restore accepted=%d\n",oft_gauge_request(OFT_GAUGE_RESTORE));
-                if(!discard_command && strcmp(command,"gauge-history")==0)printf("OFT_GAUGE request=history accepted=%d\n",oft_gauge_request(OFT_GAUGE_HISTORY));
-                if(!discard_command && strcmp(command,"gauge-model")==0)printf("OFT_GAUGE request=model accepted=%d\n",oft_gauge_request(OFT_GAUGE_MODEL));
-                if(!discard_command && strcmp(command,"settings-refresh")==0)oft_udp_settings_refresh();
-                if(!discard_command && strcmp(command,"settings-video-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(0));
-                if(!discard_command && strcmp(command,"settings-zoom-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(1));
-                if(!discard_command && strcmp(command,"settings-photo-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(2));
-                if(!discard_command && strcmp(command,"settings-photo-file-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(3));
-                if(!discard_command && strcmp(command,"settings-photo-size-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(4));
-                if(!discard_command && strcmp(command,"settings-hd-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(5));
-                if(!discard_command && strcmp(command,"settings-27k-test")==0)printf("OFT_SETTINGS_TEST accepted=%d\n",oft_udp_settings_test(6));
-                if(!discard_command && strcmp(command,"settings-mode-photo")==0)printf("OFT_SETTINGS_MODE accepted=%d\n",oft_udp_setting(OFT_SET_MODE,5,0));
-                if(!discard_command && strcmp(command,"settings-mode-video")==0)printf("OFT_SETTINGS_MODE accepted=%d\n",oft_udp_setting(OFT_SET_MODE,1,0));
-                if(!discard_command && strcmp(command,"video-fresh")==0)oft_video_latency_mode(true);
-                if(!discard_command && strcmp(command,"video-balance")==0)oft_video_latency_mode(false);
-                if(!discard_command && strcmp(command,"video-hide")==0)oft_udp_head_mode(false);
-                if(!discard_command && strcmp(command,"video-trace-on")==0)printf("OFT_VIDEO_TRACE armed=%d\n",oft_video_trace_arm());
-                if(!discard_command && strcmp(command,"video-trace")==0)oft_video_trace_dump();
-                if(!discard_command && strcmp(command,"video-bench")==0)printf("OFT_BENCH_REQUEST accepted=%d\n",oft_video_benchmark());
-                if(!discard_command && strcmp(command,"video-loss-test")==0)printf("OFT_VIDEO_LOSS_TEST accepted=%d\n",oft_video_loss_test());
-                if(!discard_command && strcmp(command,"video-burst")==0)printf("OFT_VIDEO_BURST accepted=%d maximum=3 seconds=120\n",oft_video_burst_trial(3));
-                if(!discard_command && strcmp(command,"video-burst6")==0)printf("OFT_VIDEO_BURST accepted=%d maximum=6 seconds=120\n",oft_video_burst_trial(6));
-                if(!discard_command && strcmp(command,"video-idr")==0)oft_video_idr_only();
-                if(!discard_command && strcmp(command,"ui-hold-test")==0)printf("OFT_UI_HOLD_REQUEST accepted=%d\n",oft_ui_hold_test());
-                if(!discard_command && strcmp(command,"ui-menu-test")==0)printf("OFT_UI_MENU_REQUEST accepted=%d\n",oft_ui_menu_test());
-                if(!discard_command && strcmp(command,"haptic-double-test")==0){oft_motion_head_ack(true);printf("OFT_HAPTIC_DOUBLE started=1 camera_input=0\n");}
-                if(!discard_command && strcmp(command,"sample-dump")==0)oft_video_sample_dump();
+            if(c=='\n'){
                 if(!discard_command){
-                    /* Marker acknowledgement uses the MCU telemetry clock.
-                       This command has no camera/control side effects. */
-                    if(command_size>5&&strncmp(command,"mark-",5)==0){
-                        bool safe=true;for(size_t j=5;j<command_size;j++)
-                            if(!((command[j]>='a'&&command[j]<='z')||(command[j]>='A'&&command[j]<='Z')||(command[j]>='0'&&command[j]<='9')))safe=false;
-                        if(safe)printf("OFT_MARK us=%lld name=%s\n",(long long)esp_timer_get_time(),command+5);
-                    }
-                    if(strcmp(command,"haptic-test")==0)oft_motion_haptic_test();
-                    const char *probes[]={"probe-yaw+","probe-yaw-","probe-pitch+","probe-pitch-"};
-                    for(unsigned j=0;j<4;j++)if(strcmp(command,probes[j])==0)
-                        printf("OFT_PROBE request=%u accepted=%d\n",j,oft_udp_probe(j));
+                    if(command_size&&command[command_size-1]=='\r')command_size--;
+                    command[command_size]='\0';
+                    serial_dispatch(command);
                 }
                 command_size=0;discard_command=false;
-            } else if(command_size<sizeof(command)-1)command[command_size++]=c;
+            }else if(c!='\0'&&command_size<sizeof(command)-1)command[command_size++]=c;
             else discard_command=true;
         }
-        if(run_tests) {
-            oft_udp_snapshot_t test_udp;oft_udp_snapshot(&test_udp);
-            oft_video_snapshot_t test_video;oft_video_snapshot(&test_video);
-            if(test_udp.state!=OFT_UDP_OFF||test_video.busy||heap_caps_get_free_size(MALLOC_CAP_SPIRAM)<3000000){
-                printf("OFT_TEST_REFUSED disconnect camera and wait for decoder release first\n");
-            }else{
-                oft_protocol_run_selftests();
-                protocol_tests_ran=true;
-            }
-        }
-        if(run_dump)oft_video_dump();
         static oft_video_snapshot_t preview;oft_video_snapshot(&preview);
         static oft_udp_snapshot_t video_udp;oft_udp_snapshot(&video_udp);
         printf("OFT_MEMORY psram_mhz=%d cpu_mhz=%d\n",CONFIG_SPIRAM_SPEED,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
@@ -252,6 +324,7 @@ void app_main(void)
         printf("OFT_WIFI state=%u attempts=%u reason=%d\n",wifi.state,wifi.attempts,wifi.last_reason);
         static oft_udp_snapshot_t udp;oft_udp_snapshot(&udp);
         printf("OFT_UDP_DETAIL %s\n",udp.detail);
+        if(udp.state==OFT_UDP_FAULT)puts("OFT_UDP_STATUS state=fault");
         printf("OFT_UDP state=%u port=%u packets=%u media=%u ack=%u max_ack_gap_us=%u registration=%u enable=%u heartbeat=%u/%u invalid=%u ambiguous=%u stack_free=%u\n",
             udp.state,udp.local_port,udp.packets,udp.media_packets,udp.acks,(unsigned)udp.max_ack_gap_us,udp.registrations,
             udp.enable_count,udp.heartbeat_replies,udp.heartbeat_sent,udp.invalid_packets,udp.ambiguous_status,(unsigned)udp.stack_free);
@@ -301,7 +374,7 @@ void app_main(void)
             motion.mag_rhall[0],motion.mag_rhall[1],
             (long long)((esp_timer_get_time()-motion.mag_sample_us[0])/1000),
             (long long)((esp_timer_get_time()-motion.mag_sample_us[1])/1000));
-        if(protocol_tests_ran)printf("OFT_PROTOCOL tests=%u failures=%u ignored=%u\n",
+        printf("OFT_PROTOCOL tests=%u failures=%u ignored=%u\n",
             (unsigned)Unity.NumberOfTests,(unsigned)Unity.TestFailures,(unsigned)Unity.TestIgnores);
         fflush(stdout);
         vTaskDelay(pdMS_TO_TICKS(1000));

@@ -32,6 +32,7 @@
 void setUp(void) {}
 void tearDown(void) {}
 void oft_protocol_run_selftests(void);
+esp_err_t oft_network_stop_status(bool arm);
 void __wrap_unity_putc(int c) { putchar(c); }
 void __wrap_unity_flush(void) { fflush(stdout); }
 
@@ -76,6 +77,7 @@ void app_main(void)
     esp_chip_info(&chip);
     oft_protocol_run_selftests();
     bool protocol_tests_ran=true;
+    bool ble_started=false;
     esp_err_t radio_result=ESP_ERR_INVALID_STATE;
     early_boot=false;
 #ifdef OFT_CABAC32
@@ -88,7 +90,10 @@ void app_main(void)
         printf("OFT_MOTION start=%s\n",esp_err_to_name(motion_result));
         printf("OFT_PERIPHERALS start=%s\n",esp_err_to_name(oft_peripherals_start()));
         radio_result=oft_network_start();
-        if(radio_result==ESP_OK)radio_result=oft_ble_start();
+        if(radio_result==ESP_OK){
+            radio_result=oft_ble_start();
+            ble_started=radio_result==ESP_OK;
+        }
         if(radio_result==ESP_OK)radio_result=oft_udp_start();
         if(radio_result==ESP_OK)oft_video_start();
     }
@@ -99,18 +104,25 @@ void app_main(void)
             if(!download_stage){oft_udp_stop();download_stage=1;download_deadline=esp_timer_get_time()+5000000;}
             oft_udp_snapshot_t u;oft_udp_snapshot(&u);
             if(download_stage==1&&(u.state==OFT_UDP_OFF||u.state==OFT_UDP_FAULT)){
-                oft_ble_disconnect();download_stage=2;
+                oft_network_stop_status(true);
+                if(ble_started)oft_ble_disconnect(); /* BLE queues the Wi-Fi stop. */
+                else oft_network_stop();
+                download_stage=2;
+                puts("OFT_DOWNLOAD waiting for radio shutdown");
             }
-            oft_ble_snapshot_t b;oft_ble_snapshot(&b);oft_network_snapshot_t w;oft_network_snapshot(&w);
-            /* A fixed150ms delay could race Wi-Fi BA/TX shutdown. Wait for the
-               actual terminal state before forcing ROM download. */
-            if(download_stage==2&&w.state==OFT_NETWORK_OFF&&
-                (b.state==OFT_BLE_IDLE||b.state==OFT_BLE_OFF||b.state==OFT_BLE_FAULT)){
-                REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG, LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);
-                esp_restart();
-            }
+            oft_ble_snapshot_t b;oft_ble_snapshot(&b);
+            esp_err_t stop_rc=oft_network_stop_status(false);
             if(esp_timer_get_time()>=download_deadline){
-                printf("OFT_DOWNLOAD cancelled: radio shutdown did not finish\n");
+                printf("OFT_DOWNLOAD cancelled: shutdown unconfirmed, stage=%u wifi_rc=0x%x\n",download_stage,(unsigned)stop_rc);
+                download_requested=false;download_stage=0;
+            }else if(download_stage==2&&stop_rc!=ESP_ERR_NOT_FINISHED&&
+                (!ble_started||b.state==OFT_BLE_IDLE||b.state==OFT_BLE_OFF||b.state==OFT_BLE_FAULT)){
+                if(stop_rc==ESP_OK){
+                    puts("OFT_DOWNLOAD radio shutdown confirmed, wifi_rc=0x0");
+                    REG_SET_BIT(LP_SYSTEM_REG_SYS_CTRL_REG, LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT);
+                    esp_restart();
+                }
+                printf("OFT_DOWNLOAD cancelled: Wi-Fi shutdown failed, rc=0x%x (%s)\n",(unsigned)stop_rc,esp_err_to_name(stop_rc));
                 download_requested=false;download_stage=0;
             }
         }

@@ -66,7 +66,7 @@ Mosaico-FrameTap 是一个运行在 **ESP-Mosaico V1.0 / ESP32-S31** 上的实�
 - 16 MB PSRAM；USB CDC 日志与下载恢复。
 - BQ27220 电量计；当前电池配置仅针对已确认的 **65 mAh** 电池。
 
-开发使用 **ESP-IDF 6.1 的 esp32s31 preview target**，不是 esp32s3。依赖锁定于 `dependencies.lock`，OpenH264 固定为子模块提交。不要通过升级 SDK 或替换芯片目标来绕过编译错误。
+开发基线为 **ESP-IDF `release/v6.2` + `esp32s31`**，支持 macOS 和 Windows 构建。不得改用 `esp32s3` 或修改 SDK 源码。依赖锁定于 `dependencies.lock`，OpenH264 固定为子模块提交。
 
 克隆后先初始化依赖子模块：
 
@@ -74,14 +74,21 @@ Mosaico-FrameTap 是一个运行在 **ESP-Mosaico V1.0 / ESP32-S31** 上的实�
 git submodule update --init --recursive
 ```
 
-Windows / PowerShell、已安装匹配 EIM 环境时：
+激活匹配的 EIM 环境后，在 macOS 构建：
+
+```sh
+./scripts/mosaico.sh configure
+./scripts/mosaico.sh build
+```
+
+Windows / PowerShell：
 
 ```powershell
 ./scripts/mosaico.ps1 configure
 ./scripts/mosaico.ps1 build
 ```
 
-首次烧录前必须核对芯片、串口和现有分区。当前脚本是**应用分区烧录**，不是任意新板的一键全量安装器。具体操作、SDK 路径和恢复说明见 [构建与烧录](docs/build.md)。
+构建包装器限制并行度为 2；Windows 烧录包装器只写**应用分区**，不是通用全量安装器。须经板主授权，先核对芯片、串口和分区。详见 [构建与烧录](docs/build.md)。
 
 ## 电量说明
 

@@ -13,12 +13,14 @@
 
 typedef struct {char ssid[33],password[65];} join_t;
 static QueueHandle_t requests;
-static atomic_bool stop_requested,link_down,got_ip;
+static atomic_bool link_down,got_ip;
 static atomic_int disconnect_reason;
 static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 static oft_network_snapshot_t view;
+static bool stop_requested,awaiting_stop_request;
+static esp_err_t stop_result=ESP_OK;
 static const char *TAG="oft_wifi";
-static bool initialized,ram_storage,started,wanted;
+static bool initialized,stop_needed,config_dirty,wanted;
 static int64_t deadline,retry_at;
 
 void oft_network_snapshot(oft_network_snapshot_t *out){portENTER_CRITICAL(&mux);*out=view;portEXIT_CRITICAL(&mux);}
@@ -37,16 +39,27 @@ static void event_handler(void *ctx,esp_event_base_t base,int32_t id,void *event
         atomic_store(&got_ip,true);
     }
 }
-static void disconnect_wifi(bool fault)
+static esp_err_t disconnect_wifi(bool fault)
 {
     wanted=false;deadline=retry_at=0;
-    if(started){esp_wifi_disconnect();esp_wifi_stop();started=false;}
-    if(ram_storage){
-        wifi_config_t empty={0};esp_wifi_set_config(WIFI_IF_STA,&empty); /* RAM storage only */
+    esp_err_t stopped=ESP_OK,cleared=ESP_OK;
+    if(stop_needed){
+        esp_err_t rc=esp_wifi_disconnect();
+        if(rc!=ESP_OK)ESP_LOGW(TAG,"STA disconnect rc=0x%x (%s); checking stop",(unsigned)rc,esp_err_to_name(rc));
+        stopped=esp_wifi_stop();
+        if(stopped==ESP_OK)stop_needed=false;
+    }
+    if(config_dirty){
+        wifi_config_t empty={0};
+        cleared=esp_wifi_set_config(WIFI_IF_STA,&empty); /* RAM storage only */
+        if(cleared==ESP_OK)config_dirty=false;
     }
     portENTER_CRITICAL(&mux);view.ip[0]=0;portEXIT_CRITICAL(&mux);
     atomic_store(&got_ip,false);atomic_store(&link_down,false);
-    state(fault?OFT_NETWORK_FAULT:OFT_NETWORK_OFF);
+    esp_err_t rc=stopped!=ESP_OK?stopped:cleared;
+    if(rc!=ESP_OK)ESP_LOGE(TAG,"STA shutdown failed: stop=0x%x clear=0x%x",(unsigned)stopped,(unsigned)cleared);
+    state(fault||rc!=ESP_OK?OFT_NETWORK_FAULT:OFT_NETWORK_OFF);
+    return rc;
 }
 static esp_err_t initialize_wifi(void)
 {
@@ -65,7 +78,6 @@ static esp_err_t initialize_wifi(void)
         initialized=true;
     }
     rc=esp_wifi_set_storage(WIFI_STORAGE_RAM);if(rc!=ESP_OK)return rc;
-    ram_storage=true;
     rc=esp_wifi_set_mode(WIFI_MODE_STA);if(rc!=ESP_OK)return rc;
     /* Interactive control/40Hz ACK must not wait for modem-sleep DTIM bursts.
        This is RAM-only on our owned STA, not a persistent network setting. */
@@ -75,24 +87,32 @@ static void manager(void *unused)
 {
     (void)unused;join_t join;
     for(;;){
-        if(atomic_exchange(&stop_requested,false)){
+        portENTER_CRITICAL(&mux);
+        bool stop=stop_requested;stop_requested=false;
+        portEXIT_CRITICAL(&mux);
+        if(stop){
             while(xQueueReceive(requests,&join,0)==pdTRUE)clear_join(&join);
-            disconnect_wifi(false);
+            esp_err_t rc=disconnect_wifi(false);
+            portENTER_CRITICAL(&mux);
+            if(!stop_requested&&!awaiting_stop_request)stop_result=rc;
+            portEXIT_CRITICAL(&mux);
         }
         if(xQueueReceive(requests,&join,pdMS_TO_TICKS(20))==pdTRUE){
-            disconnect_wifi(false);
-            esp_err_t rc=initialize_wifi();
+            esp_err_t rc=disconnect_wifi(false);
+            if(rc!=ESP_OK){clear_join(&join);continue;}
+            rc=initialize_wifi();
             if(rc==ESP_OK){
                 wifi_config_t cfg={0};
                 memcpy(cfg.sta.ssid,join.ssid,strlen(join.ssid));
                 memcpy(cfg.sta.password,join.password,strlen(join.password));
                 cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
                 cfg.sta.pmf_cfg.capable=true;
+                config_dirty=true;
                 rc=esp_wifi_set_config(WIFI_IF_STA,&cfg);
                 volatile uint8_t *p=(volatile uint8_t*)&cfg;for(size_t i=0;i<sizeof(cfg);i++)p[i]=0;
             }
             clear_join(&join);
-            if(rc==ESP_OK){rc=esp_wifi_start();started=rc==ESP_OK;}
+            if(rc==ESP_OK){stop_needed=true;rc=esp_wifi_start();}
             if(rc==ESP_OK){
                 wanted=true;
                 portENTER_CRITICAL(&mux);view.attempts=1;view.last_reason=0;portEXIT_CRITICAL(&mux);
@@ -143,4 +163,26 @@ bool oft_network_join(const char *ssid,const char *password)
     join_t request={0};strlcpy(request.ssid,ssid,sizeof(request.ssid));strlcpy(request.password,password,sizeof(request.password));
     bool ok=xQueueSend(requests,&request,0)==pdTRUE;clear_join(&request);return ok;
 }
-void oft_network_stop(void){atomic_store(&stop_requested,true);}
+void oft_network_stop(void)
+{
+    if(!requests)return;
+    portENTER_CRITICAL(&mux);
+    stop_requested=true;
+    awaiting_stop_request=false;
+    stop_result=ESP_ERR_NOT_FINISHED;
+    portEXIT_CRITICAL(&mux);
+}
+
+/* USB recovery arms before asking BLE to stop. An older in-flight stop must
+   not acknowledge that request. No manager means no Wi-Fi was started. */
+esp_err_t oft_network_stop_status(bool arm)
+{
+    portENTER_CRITICAL(&mux);
+    if(arm&&requests){
+        awaiting_stop_request=true;
+        stop_result=ESP_ERR_NOT_FINISHED;
+    }
+    esp_err_t rc=stop_result;
+    portEXIT_CRITICAL(&mux);
+    return rc;
+}

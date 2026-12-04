@@ -4,10 +4,10 @@ This repository is the independent ESP-Mosaico V1.0 / ESP32-S31 firmware.
 Read README.md, docs/build.md and docs/development.md before changes.
 Do not deploy to ROCK 4D or import its Linux runtime as a dependency.
 
-Use the pinned ESP-IDF 6.1 preview target esp32s31; do not substitute esp32s3,
-upgrade the SDK or patch SDK sources. Bound local builds to two jobs and run
-firmware tests on the positively identified board. Do not run legacy Python
-pytest or broad Windows media analysis.
+Use ESP-IDF release/v6.2 and target esp32s31 on macOS or Windows.
+Do not substitute esp32s3 or patch SDK sources. Bound local builds to two jobs
+(one in the nested bootloader build) and run firmware tests on the positively
+identified board. Do not run legacy Python pytest or broad Windows media analysis.
 
 Hardware actions require the current owner's authorization; historical lab
 authorizations do not automatically authorize actions on another user's board.

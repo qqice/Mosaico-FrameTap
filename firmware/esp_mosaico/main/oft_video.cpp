@@ -58,7 +58,6 @@ extern "C" bool oft_video_benchmark(void)
     oft_video_stop_refresh();bench_requested=true;return true;
 }
 static void detail(const char *s);
-static std::atomic<bool> sparse{true};
 static std::atomic<bool> reassembly_reset{false};
 struct Trace {int64_t at;uint16_t size;uint8_t prefix[64];uint64_t bitmap;uint32_t declared,used,complete,dropped;uint8_t group,count,protected_idr;};
 static Trace *traces;static unsigned trace_count;static int64_t trace_until;
@@ -152,7 +151,7 @@ static bool begin_refresh(unsigned interval_ms)
     reassembly_reset.store(true);
     refresh_remaining=interval_ms?11:0;refresh_interval=interval_ms?interval_ms:5000;
     refresh_generation=s.last_idr_generation;refresh_request_count=u.keyframe_requests;
-    refresh_wait=esp_timer_get_time();sparse=true;
+    refresh_wait=esp_timer_get_time();
     missed_picture=0;recovery_level=0;
     portENTER_CRITICAL(&mux);view.sparse_live=interval_ms!=0;view.refresh_interval_ms=refresh_interval;view.refresh_failures=0;view.refresh_recovering=false;view.retry_after_ms=0;portEXIT_CRITICAL(&mux);
     return true;
@@ -204,9 +203,6 @@ extern "C" void oft_video_poll(void)
             refresh_generation=s.last_idr_generation;refresh_request_count=u.keyframe_requests;
             portENTER_CRITICAL(&mux);view.refresh_recoveries++;portEXIT_CRITICAL(&mux);
             printf("OFT_VIDEO_REFRESH recovery=1 reason=missing_picture_after_matched_ack known_loss=%d age_ms=%lld\n",s.lost_idr_source_us>u.keyframe_sent_us,(long long)(now-u.keyframe_sent_us)/1000);
-        }else if(u.state!=OFT_UDP_READY||u.keyframe_failures){
-            stop_refresh();gui_refresh=false;portENTER_CRITICAL(&mux);view.refresh_failures++;portEXIT_CRITICAL(&mux);
-            detail("VIDEO refresh failed; automatic requests stopped");
         }else if(received){
             missed_picture=0;recovery_level=0;
             refresh_wait=0;refresh_due=u.keyframe_sent_us+(int64_t)refresh_interval*1000;
@@ -267,7 +263,6 @@ extern "C" void oft_video_feed(const uint8_t *data,size_t size,int64_t at)
     Packet p;p.at=at;p.size=(uint16_t)size;memcpy(p.bytes,data,size);p.hash=checksum(p.bytes,size);
     bool ok=xQueueSend(packets,&p,0)==pdTRUE;
     portENTER_CRITICAL(&mux);view.packets++;if(!ok)view.queue_drops++;portEXIT_CRITICAL(&mux);
-    if(!ok&&!sparse.load())epoch.fetch_add(1); // A lost later P packet cannot invalidate an already complete sparse IDR.
 }
 extern "C" uint32_t oft_video_copy(uint16_t *dst,size_t capacity,uint32_t after)
 {return oft_video_copy_timed(dst,capacity,after,nullptr);}
@@ -718,7 +713,7 @@ static void assembly_worker(void *)
         }
         portENTER_CRITICAL(&mux);view.nal_mask=mask;view.au_bytes=n;portEXIT_CRITICAL(&mux);
         bool idr=(mask&(1u<<5))!=0;
-        if(sparse.load()&&!admit_sparse_picture(idr,vcl,kind,burst_budget(),synchronized,remaining_predicted))continue;
+        if(!admit_sparse_picture(idr,vcl,kind,burst_budget(),synchronized,remaining_predicted))continue;
         size_t prefix=0;
         if(mask&(1u<<5)){
             // A genuine new random-access point supersedes old queued pictures.

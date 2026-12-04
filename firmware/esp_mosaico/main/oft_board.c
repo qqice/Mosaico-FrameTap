@@ -122,7 +122,7 @@ esp_err_t oft_board_display_start(void)
     lv_cfg.task_priority=3;lv_cfg.task_affinity=0;
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lv_cfg),TAG,"LVGL");
     const lvgl_port_display_cfg_t display_cfg={.io_handle=io,.panel_handle=panel,
-        .buffer_size=480*40,.double_buffer=true,.hres=480,.vres=480,.monochrome=false,
+        .buffer_size=480*32,.double_buffer=true,.hres=480,.vres=480,.monochrome=false,
         .color_format=LV_COLOR_FORMAT_RGB565,
         .rounder_cb=co5300_round_area,
         .rotation={.swap_xy=false,.mirror_x=false,.mirror_y=false},

@@ -392,7 +392,8 @@ extern "C" void oft_video_sample_dump(void)
 static void decode_worker(void *)
 {
     auto *back=(uint16_t*)heap_caps_malloc(RGB_BYTES,MALLOC_CAP_SPIRAM);
-    if(!back){detail("Video unavailable: RGB allocation");vTaskDelete(nullptr);return;}
+    if(!back){detail("Video unavailable: RGB allocation");vTaskDeleteWithCaps(nullptr);return;}
+    printf("OFT_VIDEO_STACK decode_stack=%p\n",static_cast<void*>(xTaskGetStackStart(nullptr)));
     ISVCDecoder *decoder=nullptr;unsigned current_epoch=0;int expected_frame_num=1;Unit u;
     int64_t fps_start=esp_timer_get_time();unsigned fps_count=0;
     for(;;){
@@ -659,7 +660,8 @@ static void assembly_worker(void *)
 {
     auto *g=(uint8_t*)heap_caps_malloc(OFT_MEDIA_GROUP_BYTES,MALLOC_CAP_SPIRAM);
     auto *au=(uint8_t*)heap_caps_malloc(AU_CAP,MALLOC_CAP_SPIRAM);
-    if(!g||!au){detail("Video assembly allocation failed");free(g);free(au);vTaskDelete(nullptr);return;}
+    if(!g||!au){detail("Video assembly allocation failed");free(g);free(au);vTaskDeleteWithCaps(nullptr);return;}
+    printf("OFT_VIDEO_STACK assemble_stack=%p\n",static_cast<void*>(xTaskGetStackStart(nullptr)));
     oft_media_t assembler;oft_media_init(&assembler,g,au,AU_CAP);
     uint8_t config[4096];size_t config_size=0;uint32_t config_mask=0;
     bool synchronized=false;unsigned seen_epoch=epoch.load(),remaining_predicted=0;uint16_t session=0;
@@ -759,9 +761,12 @@ extern "C" void oft_video_start(void)
     image_lock=xSemaphoreCreateMutexStatic(&image_control);
     packets=xQueueCreateStatic(128,sizeof(Packet),packet_storage,&packet_control);
     units=xQueueCreateStatic(128,sizeof(Unit),unit_storage,&unit_control);
-    bool ok=xTaskCreatePinnedToCore(decode_worker,"oft_decode",24576,nullptr,1,nullptr,1)==pdPASS;
+    // DMA capability excludes LP/RTC RAM on ESP32-S31.
+    bool ok=xTaskCreatePinnedToCoreWithCaps(decode_worker,"oft_decode",24576,nullptr,1,nullptr,1,
+        MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA)==pdPASS;
     // Drain bursts before low-priority decode; keep the control writer above us.
-    if(ok)ok=xTaskCreatePinnedToCore(assembly_worker,"oft_assemble",12288,nullptr,4,nullptr,1)==pdPASS;
+    if(ok)ok=xTaskCreatePinnedToCoreWithCaps(assembly_worker,"oft_assemble",12288,nullptr,4,nullptr,1,
+        MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA)==pdPASS;
     if(ok)ok=xTaskCreate(refresh_worker,"oft_refresh",4096,nullptr,1,nullptr)==pdPASS;
     portENTER_CRITICAL(&mux);view.available=ok;portEXIT_CRITICAL(&mux);
     if(!ok)detail("Video worker unavailable");

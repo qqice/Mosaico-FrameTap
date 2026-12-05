@@ -2,8 +2,10 @@
 #include "oft_udp.h"
 #include "oft_ui.h"
 #include "oft_motion.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "unity.h"
 #include <string.h>
@@ -154,9 +156,10 @@ esp_err_t oft_touch_start(esp_lcd_touch_handle_t touch,lv_display_t *display)
     lv_indev_t *input=lv_indev_create();if(!input)return ESP_ERR_NO_MEM;
     lv_indev_set_type(input,LV_INDEV_TYPE_POINTER);lv_indev_set_disp(input,display);
     lv_indev_set_read_cb(input,read_gui);lv_timer_set_period(lv_indev_get_read_timer(input),20);
-    if(xTaskCreatePinnedToCore(poll_touch,"oft_touch",4096,NULL,5,&sampler,0)!=pdPASS){lv_indev_delete(input);return ESP_ERR_NO_MEM;}
+    if(xTaskCreatePinnedToCoreWithCaps(poll_touch,"oft_touch",4096,NULL,5,&sampler,0,
+            MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA)!=pdPASS){lv_indev_delete(input);return ESP_ERR_NO_MEM;}
     esp_err_t rc=esp_lcd_touch_register_interrupt_callback(touch,touch_interrupt);
-    if(rc!=ESP_OK){vTaskDelete(sampler);sampler=NULL;lv_indev_delete(input);return rc;}
+    if(rc!=ESP_OK){vTaskDeleteWithCaps(sampler);sampler=NULL;lv_indev_delete(input);return rc;}
     return ESP_OK;
 }
 static void arm_test_lease(lease_t *l,sample_t *s,region_t *r)

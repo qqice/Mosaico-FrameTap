@@ -7,6 +7,7 @@
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_co5300.h"
@@ -120,6 +121,7 @@ esp_err_t oft_board_display_start(void)
 
     lvgl_port_cfg_t lv_cfg=ESP_LVGL_PORT_INIT_CONFIG();
     lv_cfg.task_priority=3;lv_cfg.task_affinity=0;
+    lv_cfg.task_stack_caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA;
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lv_cfg),TAG,"LVGL");
     const lvgl_port_display_cfg_t display_cfg={.io_handle=io,.panel_handle=panel,
         .buffer_size=480*32,.double_buffer=true,.hres=480,.vres=480,.monochrome=false,

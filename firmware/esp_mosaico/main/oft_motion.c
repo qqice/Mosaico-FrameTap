@@ -10,7 +10,9 @@
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include <math.h>
@@ -195,7 +197,8 @@ esp_err_t oft_motion_start(void)
     rc=esp_timer_create(&timer,&haptic_timer);if(rc!=ESP_OK)return rc;
     rc=esp_timer_start_periodic(haptic_timer,2000);
     if(rc!=ESP_OK){esp_timer_delete(haptic_timer);return rc;}
-    if(xTaskCreatePinnedToCore(task,"oft_motion",6144,NULL,6,NULL,0)!=pdPASS){
+    if(xTaskCreatePinnedToCoreWithCaps(task,"oft_motion",6144,NULL,6,NULL,0,
+            MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA)!=pdPASS){
         esp_timer_stop(haptic_timer);esp_timer_delete(haptic_timer);vQueueDelete(events);events=NULL;return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

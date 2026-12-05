@@ -13,6 +13,7 @@
 #include "esp_random.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
@@ -751,4 +752,8 @@ static void manager(void *unused)
     }
 }
 esp_err_t oft_udp_start(void)
-{return xTaskCreate(manager,"oft_udp",6144,NULL,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;}
+{
+    /* On S31, requiring DMA excludes LP RAM for the control writer's stack. */
+    return xTaskCreateWithCaps(manager,"oft_udp",6144,NULL,5,NULL,
+        MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;
+}

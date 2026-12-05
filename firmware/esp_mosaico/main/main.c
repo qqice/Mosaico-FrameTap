@@ -7,6 +7,7 @@
 #include "esp_system.h"
 #include "esp_vfs.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "tinyusb.h"
@@ -334,6 +335,12 @@ static void serial_dispatch(char *line)
     }
 }
 
+static void *stack_base(const char *name)
+{
+    TaskHandle_t task=xTaskGetHandle(name);
+    return task?xTaskGetStackStart(task):NULL;
+}
+
 /* Tests gate radio startup; live control also requires profile, session,
    heartbeat, priming-center receipt and a fresh physical touch gesture. */
 void app_main(void)
@@ -380,6 +387,13 @@ void app_main(void)
     // Never interpret the continuation of a line drained before readiness.
     bool discard_command=boot_rx_partial;
     record_stage(LOOP_READY);
+    /* These workers persist after successful startup. Record actual allocation
+       bases once; do not scan FreeRTOS task lists in the periodic status loop. */
+    void *main_stack=xTaskGetStackStart(NULL);
+    void *lvgl_stack=board_result==ESP_OK?stack_base("taskLVGL"):NULL;
+    void *touch_stack=board_result==ESP_OK?stack_base("oft_touch"):NULL;
+    void *motion_stack=stack_base("oft_motion");
+    void *udp_stack=stack_base("oft_udp");
     int64_t next_status=0;
     while (true) {
         if (download_requested) {
@@ -441,7 +455,11 @@ void app_main(void)
         report_test_problem(&manual_tests,"manual");
         static oft_video_snapshot_t preview;oft_video_snapshot(&preview);
         static oft_udp_snapshot_t video_udp;oft_udp_snapshot(&video_udp);
-        printf("OFT_MEMORY psram_mhz=%d cpu_mhz=%d\n",CONFIG_SPIRAM_SPEED,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        multi_heap_info_t hp_dma;
+        heap_caps_get_info(&hp_dma,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|MALLOC_CAP_DMA);
+        printf("OFT_MEMORY psram_mhz=%d cpu_mhz=%d stack_base_main=%p lvgl=%p touch=%p motion=%p udp=%p hp_dma_free=%u hp_dma_largest=%u\n",
+               CONFIG_SPIRAM_SPEED,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,main_stack,lvgl_stack,touch_stack,motion_stack,udp_stack,
+               (unsigned)hp_dma.total_free_bytes,(unsigned)hp_dma.largest_free_block);
         static oft_peripherals_snapshot_t peripheral;oft_peripherals_snapshot(&peripheral);
         printf("OFT_LOCAL_BATTERY valid=%d percent=%u mv=%u ma=%d design_mah=%u errors=%u presses=%u queued=%u\n",peripheral.battery_valid,peripheral.percent,peripheral.millivolts,peripheral.milliamps,peripheral.design_mah,peripheral.read_errors,peripheral.button_presses,peripheral.button_queued);
         printf("OFT_GAUGE_ESTIMATE configured=%d calibrated=0\n",peripheral.gauge_configured);

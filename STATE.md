@@ -14,17 +14,15 @@
 - `scripts/mosaico.sh` / `scripts/mosaico.ps1`：受限构建；Windows 的烧录入口仅写 factory 应用。串口诊断与安全边界见 `docs/`。
 
 ## 3. 当前已完成进度
-- 已完成 P0/P1 全部清理，固件基线为 `00925d6..ef8a89c`：P0 迁移到 IDF 6.2，P1 清理测试注册、CDC、控制、电量计及解码/预览路径。
-- `e8414a5` 将启动 Unity 与 USB CDC 背压隔离，保留 78 项无线启动门控及带请求标记的 `selftest <16hex>` 回执。
-- `f3166c9` 开启 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`，规避原厂 6.1.0 bootloader 锁定 `PMA7` 导致的 Flash 无 Cache 降速。
-- `ef8a89c` 将 LVGL 条带设为 480×32；满宽 RGB565 刷新为 30,720 B，低于 S31 SPI2 的 32 KiB SCT 分段阈值，避开 CO5300 黑屏。
+- 已完成 P0/P1 全部清理及 IDF 6.2 迁移（`00925d6..ef8a89c`）：`e8414a5` 隔离开机 Unity 与 USB CDC 背压，`f3166c9` 开启 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y` 规避原厂 6.1.0 bootloader `PMA7` 回归，`ef8a89c` 将 LVGL 条带改为 480×32（30,720 B < 32 KiB SPI2 SCT 阈值）。
+- `9e94b8b` 将 `oft_udp`、`oft_motion`、`oft_touch`、`taskLVGL` 任务栈锁定至 HP SRAM（规避 IDF 6.2 默认栈回落 LP RAM 降速），并切换 `CONFIG_TINYUSB_MODE_SLAVE=y` 规避 DWC2 DMA 模式 EP0 风险。
+- `97a7057`（预览独立提交）将 `oft_video.cpp` 中 `oft_decode`（24 KiB）与 `oft_assemble`（12 KiB）任务栈锁定 HP SRAM，不改核绑定、优先级或 FRESH 策略。
 - 保留 FRESH 预览策略、类型化控制、250 ms 输入 watchdog、释放/取消停止、有界队列与单 writer；无线断开不能保证停止包送达。
 
 ## 4. 本轮板端验收（据验收记录）
-- `ESP32-S31 rev v0.0`，MAC `30:ed:a0:f4:0b:f8`；仅向 factory 应用区 `0x20000` 烧录 `ef8a89c`（2,064,336 B），未动原厂 bootloader、分区表、NVS 或 NAND。
-- 启动 4.15 s，LVGL 渲染 8.74–9.27 ms；开机 Unity `78/0/0`（通过/失败/忽略），实时 `--selftest` 返回 `pass`，退出码 0。
-- IMU、双磁力计、电量计和 BLE 正常；用户目视确认屏幕丝滑点亮，触摸正常。
-- 本轮尚未连接 Pocket 3，未做实机配对、推流预览或控机联调；相机相关历史验收见 `docs/development.md`，不是本轮复测。
+- `ESP32-S31 rev v0.0`，MAC `30:ed:a0:f4:0b:f8`；仅向 factory 应用区 `0x20000` 烧录 `97a7057`（2,063,456 B），未动原厂 bootloader、分区表、NVS 或 NAND。
+- 启动 `loop_ready=4146 ms`，LVGL `render_last_us=9.58 ms`；开机 Unity `78/0/0`，实时 `--selftest` 返回 `pass`（退出码 0）；`OFT_MEMORY` 实测 `main/lvgl/touch/motion/udp` 栈基址均在 `0x2f...` HP SRAM，`hp_dma_free=77,319 B`、`hp_dma_largest=69,632 B`。
+- IMU、双磁力计（已实测左右与空载三态真值）、电量计和 BLE 正常；先前已目视确认屏幕丝滑点亮与触摸正常，本轮 `97a7057` 未重复连接 Pocket 3 实机推流或控机联调（历史相机验收见 `docs/development.md`）。
 
 ## 5. 最小验证命令
 - macmini 使用 EIM 环境 `release-v6.2`；复现时固定 SDK 提交 `528030656a8b10decb096b811a1bdd5ddc1eb4dd`。
